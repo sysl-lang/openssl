@@ -36,7 +36,12 @@ enum KeyKind
 
     Ed25519
 
-    // A key OpenSSL read and this package signs nothing with: another curve, Ed448, X25519, DSA.
+    // An elliptic-curve key on a curve this package signs nothing with, and the curve's name as
+    // OpenSSL's own short name for it (`secp256k1`, `secp224r1`, `brainpoolP256r1`).
+    EcOther(curve: string)
+
+    // A key OpenSSL read and this package signs nothing with that is not an elliptic-curve key
+    // over a named curve: Ed448, X25519, DSA.
     Other
 end KeyKind
 
@@ -69,7 +74,7 @@ private[openssl] kind_of(p: *c.EvpPkey) -> KeyKind
             if curve == "prime256v1" then KeyKind.EcP256
             else if curve == "secp384r1" then KeyKind.EcP384
             else if curve == "secp521r1" then KeyKind.EcP521
-            else KeyKind.Other
+            else KeyKind.EcOther(curve)
         Err(_) -> KeyKind.Other
 end kind_of
 

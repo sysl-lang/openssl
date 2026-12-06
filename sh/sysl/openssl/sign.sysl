@@ -22,9 +22,9 @@
 module sh.sysl.openssl
 
 import sh.sysl.openssl.c
-import sysl.slices.as_ptr
+import sysl.slices.{as_ptr, as_mut_ptr}
 import sysl.raw.ptr_cast
-import sysl.buf.{Buf, buf}
+import sysl.buf.{Buf, buf, buf_filled}
 
 // The algorithms a token names.
 //
@@ -231,25 +231,24 @@ sign_der(key: &PrivateKey, alg: Algorithm, message: []const u8) -> Result[Buf[u8
     var nothing: [1]u8
     val tbs = if message.len == 0 then &nothing[0] else as_ptr(message)
 
-    // **Room enough for RSA-8192, and no allocator asked for.** A key past that is refused rather
-    // than truncated; nothing in JOSE uses one.
-    var room: [1024]u8
-    var wrote: usize = 1024
+    // **The room is whatever the key says it needs.** The first call, with a null buffer, asks how
+    // much; the output is sized to that, so a key of any size signs.
+    var wrote: usize = 0
 
-    // The first call, with a null buffer, asks how much room is needed; the second fills it.
     if ready == 1 then ready = c.digest_sign(ctx, null, &wrote, tbs, message.len)
 
-    if ready == 1 && wrote > 1024 then ready = 0
+    if ready == 1 && (wrote == 0 || wrote > 0x7fffffff) then ready = 0
 
-    if ready == 1 then ready = c.digest_sign(ctx, &room[0], &wrote, tbs, message.len)
+    var out = buf_filled(if ready == 1 then wrote else 0, u8(0))
+
+    if ready == 1 then ready = c.digest_sign(ctx, as_mut_ptr(out.view_mut()), &wrote, tbs, message.len)
 
     c.md_ctx_free(ctx)
 
     if ready != 1 then return Err(fail(c.SSL_ERROR_SSL, s"could not sign with ${name_of(alg)}"))
 
-    var out: Buf[u8] = buf()
-
-    out.extend(room[0..<wrote])
+    // The second call says how much it wrote, which is never more than the first said it might.
+    if wrote < out.len() then out.truncate(wrote)
 
     Ok(out)
 end sign_der

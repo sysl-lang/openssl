@@ -24,6 +24,7 @@ private[openssl] kind_name(kind: KeyKind) -> string = kind match
     EcP384 -> "p-384"
     EcP521 -> "p-521"
     Ed25519 -> "ed25519"
+    EcOther(curve) -> s"ec:${curve}"
     Other -> "other"
 
 private[openssl] joined(a: string, b: string) -> Buf[u8]

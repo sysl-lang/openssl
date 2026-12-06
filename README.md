@@ -7,7 +7,7 @@ signatures, digests, HMAC, HKDF and authenticated encryption.
 
 ```
 dependencies {
-  openssl { git = "github.com/sysl-lang/openssl", version = "0.4.0" }
+  openssl { git = "github.com/sysl-lang/openssl", version = "0.4.1" }
 }
 ```
 
@@ -275,7 +275,7 @@ public.der()?                                // SubjectPublicKeyInfo
 public.pem()?                                // BEGIN PUBLIC KEY
 public.raw()?                                // Ed25519 only: its 32 bytes
 key.der()?                                   // unencrypted PKCS#8
-key.kind()                                   // Rsa(2048), RsaPss(bits), EcP256, EcP384, EcP521, Ed25519, Other
+key.kind()                                   // Rsa(2048), RsaPss(bits), EcP256, EcP384, EcP521, Ed25519, EcOther("secp256k1"), Other
 ```
 
 **What is written is SubjectPublicKeyInfo and unencrypted PKCS#8**, the two encodings everything

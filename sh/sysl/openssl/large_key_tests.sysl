@@ -1,0 +1,110 @@
+// Keys past what a fixed buffer once held, and curves this package reads and does not sign with.
+//
+// **The RSA keys are generated once with the `openssl` command line and kept in `testdata/`**, because
+// making a 16384-bit key takes minutes. Each signature is checked against the SHA-256 of what
+// `openssl dgst -sha256 -sign` makes from the same key over the same message: RSASSA-PKCS1-v1_5 is
+// deterministic, so there is exactly one right answer, and it comes from somebody else's code.
+
+module sh.sysl.openssl
+@tests
+
+import sysl.harness.*
+
+private rsa_8192() -> []const u8 = embed("testdata/rsa8192.pem")
+private rsa_12288() -> []const u8 = embed("testdata/rsa12288.pem")
+private rsa_16384() -> []const u8 = embed("testdata/rsa16384.pem")
+
+private message() -> string = "a message to sign"
+
+// Sign with `pem`, check the length, the command line's digest of the signature, and a round trip.
+private round_trip(pem: []const u8, bits: i32, want_sha256: string)
+    val key = private_key(pem).unwrap()
+
+    assert_eq(kind_name(key.kind()), s"rsa-${bits}")
+
+    val sig = sign(key, Rs256, message().bytes).unwrap()
+
+    assert_eq(sig.len(), usize(bits / 8))
+    assert(digest(Sha256, sig.view()).unwrap() == unhex(want_sha256), s"the RSA-${bits} signature is not the one openssl makes")
+
+    val pub = key.public_key().unwrap()
+
+    assert(verify(pub, Rs256, message().bytes, sig.view()).unwrap(), "the signature did not check out")
+    assert_eq(verify(pub, Rs256, "another message".bytes, sig.view()).unwrap(), false)
+
+    // PSS is randomised, so it can only be checked by coming back; it too is the length of the key.
+    val pss = sign(key, Ps256, message().bytes).unwrap()
+
+    assert_eq(pss.len(), usize(bits / 8))
+    assert(verify(pub, Ps256, message().bytes, pss.view()).unwrap(), "the PSS signature did not check out")
+
+    // The DER form of a non-ECDSA algorithm is the same bytes.
+    assert(sign_der(key, Rs256, message().bytes).unwrap() == sig, "sign_der differs from sign")
+
+    // An empty message signs too.
+    val empty = sign(key, Rs256, "".bytes).unwrap()
+
+    assert_eq(empty.len(), usize(bits / 8))
+    assert(verify(pub, Rs256, "".bytes, empty.view()).unwrap(), "the empty message did not check out")
+end round_trip
+
+@test
+an_rsa_8192_key_signs_and_checks()
+    round_trip(rsa_8192(), 8192, "5cd613371bec202b54b73cc37fa7f664bd4ed461b8c8bdeb8abdd1b353c0896b")
+
+@test
+an_rsa_12288_key_signs_and_checks()
+    round_trip(rsa_12288(), 12288, "c9987549154b268e320cc827d5ff43260b64be0e75d288977e014c313f67c08f")
+
+@test
+an_rsa_16384_key_signs_and_checks()
+    round_trip(rsa_16384(), 16384, "26982d50b4c3602bd4aefe2669bfa01f80a85ceb64344a528cee348edcc0a79c")
+
+@test
+smaller_keys_still_sign_the_length_of_the_key()
+    val key = generate_key(KeyKind.Rsa(2048)).unwrap()
+    val sig = sign_der(key, Rs512, message().bytes).unwrap()
+
+    assert_eq(sig.len(), 256)
+    assert(verify(key.public_key().unwrap(), Rs512, message().bytes, sig.view()).unwrap(), "RS512 did not check out")
+
+    val ed = generate_key(KeyKind.Ed25519).unwrap()
+
+    assert_eq(sign_der(ed, EdDsa, message().bytes).unwrap().len(), 64)
+
+@test
+ecdsa_der_signatures_are_still_der()
+    val key = generate_key(KeyKind.EcP256).unwrap()
+    val der = sign_der(key, Es256, message().bytes).unwrap()
+
+    assert_eq(der[0], u8(0x30))
+    assert(verify_der(key.public_key().unwrap(), Es256, message().bytes, der.view()).unwrap(), "ES256 DER did not check out")
+
+// -- the curve a key is on, when this package signs nothing with it -------------------------------
+
+@test
+a_secp256k1_key_reports_its_curve()
+    val key = private_key(embed("testdata/k1.pem")).unwrap()
+
+    assert_eq(kind_name(key.kind()), "ec:secp256k1")
+    assert_eq(kind_name(key.public_key().unwrap().kind()), "ec:secp256k1")
+
+@test
+another_curve_reports_its_own_name()
+    assert_eq(kind_name(private_key(embed("testdata/p224.pem")).unwrap().kind()), "ec:secp224r1")
+
+@test
+a_key_that_is_not_on_a_named_curve_is_other()
+    assert_eq(kind_name(private_key(embed("testdata/ed448.pem")).unwrap().kind()), "other")
+    assert_eq(kind_name(private_key(embed("testdata/x25519.pem")).unwrap().kind()), "other")
+
+@test
+a_p256_key_reports_as_it_did()
+    assert_eq(kind_name(generate_key(KeyKind.EcP256).unwrap().kind()), "p-256")
+
+@test
+a_secp256k1_key_signs_nothing()
+    val key = private_key(embed("testdata/k1.pem")).unwrap()
+
+    assert(sign(key, Es256, message().bytes).is_err(), "ES256 signed with a secp256k1 key")
+    assert(generate_key(KeyKind.EcOther("secp256k1")).is_err(), "a secp256k1 key was made")
