@@ -1,0 +1,1057 @@
+// The pause between a ClientHello and the server that answers it.
+//
+// **Three kinds of client.** Most tests drive a real one. Where the bytes themselves are the subject --
+// a hello in pieces, a hello edited on its way -- they are a real client's, carried by hand. And a
+// ClientHello no client would send is written out here byte by byte, since what is refused, and with
+// which alert, is the whole of what those tests are about.
+
+module sh.sysl.openssl
+@tests
+
+import sh.sysl.openssl.c
+import sysl.harness.*
+import sysl.buf.{Buf, buf}
+import sysl.text.{cstring, from_utf8_unchecked}
+import sysl.threads.{scope, ScopedThread}
+
+// Two self-signed certificates, each good for one name until 2126.
+private a_certificate() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBczCCARqgAwIBAgIUFjGeze1HlU3ZKa2+Lp6YAoYdePswCgYIKoZIzj0EAwIw
+    FDESMBAGA1UEAwwJYS5leGFtcGxlMCAXDTI2MTIxNTA5MTc1M1oYDzIxMjYxMTIx
+    MDkxNzUzWjAUMRIwEAYDVQQDDAlhLmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjO
+    PQMBBwNCAASHXfxXDRlt54zJ6mGD2lua45JRuHGnJKZaYzjua0b1+Itmid2eIGk5
+    JAJR5q2jjxwCnH20FrA7HORDBkq432wBo0gwRjAdBgNVHQ4EFgQUao7BH4jPLC8l
+    aWApw0eKdJ58AR8wDwYDVR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglhLmV4YW1w
+    bGUwCgYIKoZIzj0EAwIDRwAwRAIgKiLVJhAO271inkvffqKSaMQsa4Yro3OY/nat
+    38Rg0j4CIGtMhvYGVQW6INO9UHD1dd6W1oHrPn8zkUo/skm0YjYs
+    -----END CERTIFICATE-----
+    """
+
+private a_key() -> string = raw"""
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglegjxxBfFkCdIjC1
+    4gjRAuFphwc9ldO+ZE4kN3lga5KhRANCAASHXfxXDRlt54zJ6mGD2lua45JRuHGn
+    JKZaYzjua0b1+Itmid2eIGk5JAJR5q2jjxwCnH20FrA7HORDBkq432wB
+    -----END PRIVATE KEY-----
+    """
+
+private b_certificate() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBczCCARqgAwIBAgIULEbBi4m9Xp3TAytzeXbZCb9hJOYwCgYIKoZIzj0EAwIw
+    FDESMBAGA1UEAwwJYi5leGFtcGxlMCAXDTI2MTIxNTA5MTc1M1oYDzIxMjYxMTIx
+    MDkxNzUzWjAUMRIwEAYDVQQDDAliLmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjO
+    PQMBBwNCAAQZGrSHpIAYUxGn8VUk9NACxaG2JIYMiRgDoc+DEnXqKO5/kZQXw/+b
+    3GZXvAOCyatj1Ymme793MrzFTmd8hJIgo0gwRjAdBgNVHQ4EFgQUaXvDIK3wI3hg
+    Kjca7tC12Lyhad0wDwYDVR0TAQH/BAUwAwEB/zAUBgNVHREEDTALggliLmV4YW1w
+    bGUwCgYIKoZIzj0EAwIDRwAwRAIgKWgxLOGUzPofhvVpiShQXG2grsaXOmMN21na
+    SledwcQCIE9BZfWvbKDJI3z6LGAzxMRzVIp5nckxOrXF6BLDksUT
+    -----END CERTIFICATE-----
+    """
+
+private b_key() -> string = raw"""
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgV8NEVo7synAxCEnc
+    UXOSGn0UCNo/uAVluEKo1yxFlNihRANCAAQZGrSHpIAYUxGn8VUk9NACxaG2JIYM
+    iRgDoc+DEnXqKO5/kZQXw/+b3GZXvAOCyatj1Ymme793MrzFTmd8hJIg
+    -----END PRIVATE KEY-----
+    """
+
+private server_a() -> &sync Server = server(a_certificate().bytes, a_key().bytes).unwrap()
+private server_b() -> &sync Server = server(b_certificate().bytes, b_key().bytes).unwrap()
+
+// A client that trusts both, so that which one it was shown is settled by the name it checks.
+private trusting() -> &sync Client
+    val cl = client().unwrap()
+
+    cl.trust(a_certificate().bytes).unwrap()
+    cl.trust(b_certificate().bytes).unwrap()
+
+    cl
+end trusting
+
+private speaking(version: Version) -> &sync Client
+    val cl = trusting()
+
+    cl.versions(version, version).unwrap()
+
+    cl
+end speaking
+
+// Everything one end has to send.
+private wire(from: &Stream) -> Buf[u8]
+    var out: [4096]u8
+    var all: Buf[u8] = buf()
+
+    loop
+        val n = from.outgoing(out[0..<4096])
+
+        if n == 0 then return all
+
+        all.extend(out[0..<n])
+end wire
+
+private pump(from: &Stream, to: &Stream) = to.incoming(wire(from).view()).unwrap()
+
+private settle(cl: &Stream, sv: &Stream) -> Result[unit, Error]
+    for round in 0..<16
+        val a = cl.handshake()?
+
+        pump(cl, sv)
+
+        val b = sv.handshake()?
+
+        pump(sv, cl)
+
+        if a == Step.Done && b == Step.Done then return Ok(())
+    end for
+
+    Err(fail(c.SSL_ERROR_SSL, "the handshake never settled"))
+end settle
+
+// Bring a pair to the pause, and answer what the client asked for.
+private meet(cl: &Stream, sv: &Stream) -> ClientHello
+    assert(sv.client_hello().is_none(), "a session was paused before anything arrived")
+
+    cl.handshake().unwrap()
+    pump(cl, sv)
+
+    assert(sv.handshake().unwrap() == Step.Wants, "a session went on with no server chosen")
+    assert_eq(sv.waiting(), 0)
+
+    sv.client_hello().expect("a whole ClientHello did not pause the session")
+end meet
+
+private text(b: Buf[u8]) -> string = from_utf8_unchecked(b.view())
+
+private is(found: Option[Version], expected: Version) -> bool
+    found match
+        Some(v) -> v == expected
+        None -> false
+
+// The message of an answer that has to be a failure.
+private said(r: Result[unit, Error]) -> string
+    assert(r.is_err(), "what cannot be done was accepted")
+
+    r.unwrap_err().message
+end said
+
+private refused(r: Result[Step, Error]) -> string
+    assert(r.is_err(), "a handshake that cannot go on answered as if it could")
+
+    r.unwrap_err().message
+end refused
+
+// The fatal alert a server has waiting, checked to be one whole record and nothing else.
+private alert_from(sv: &Stream) -> int
+    val b = wire(sv)
+
+    assert_eq(b.len(), 7)
+    assert_eq(b[0], 21)
+    assert_eq(b[4], 2)
+    assert_eq(b[5], 2)
+
+    int(b[6])
+end alert_from
+
+// -- what is shown ------------------------------------------------------------------------------------
+
+@test
+a_paused_session_shows_the_name_and_the_protocols_in_the_clients_order()
+    val cl = trusting()
+
+    cl.offer(["spdy/9", "h2", "http/1.1"]).unwrap()
+
+    val hello = meet(connect(cl, "a.example").unwrap(), accept_paused(server_a()).unwrap())
+
+    assert(hello.server_name == Some("a.example"))
+    assert_eq(hello.protocols.len(), 3)
+    assert_eq(text(hello.protocols[0]), "spdy/9")
+    assert_eq(text(hello.protocols[1]), "h2")
+    assert_eq(text(hello.protocols[2]), "http/1.1")
+
+@test
+a_client_that_offers_no_protocol_shows_none()
+    val hello = meet(connect(trusting(), "b.example").unwrap(), accept_paused(server_a()).unwrap())
+
+    assert(hello.server_name == Some("b.example"))
+    assert_eq(hello.protocols.len(), 0)
+
+@test
+a_client_that_sends_no_name_shows_none_and_is_served()
+    val sv = server_a()
+    val cl = trusting()
+
+    cl.offer(["h2"]).unwrap()
+
+    val a = connect(cl, "a.example").unwrap()
+    val b = accept_paused(sv).unwrap()
+
+    // `connect` always sends the name; this takes it back, and leaves the check of the certificate.
+    c.ssl_ctrl(a.ssl, c.SSL_CTRL_SET_TLSEXT_HOSTNAME, i64(c.TLSEXT_NAMETYPE_host_name), null)
+
+    val hello = meet(a, b)
+
+    assert(hello.server_name.is_none(), "a name was shown that the client never sent")
+    assert_eq(hello.protocols.len(), 1)
+
+    b.proceed(sv).unwrap()
+    settle(a, b).unwrap()
+
+@test
+the_name_is_shown_as_it_was_sent()
+    val sent = raw_hello([extension(0, named("WWW.Example.COM.".bytes))])
+
+    assert(shown_for(sent).server_name == Some("WWW.Example.COM."))
+
+@test
+asking_again_while_paused_shows_the_same_and_goes_nowhere()
+    val cl = trusting()
+
+    cl.offer(["h2"]).unwrap()
+
+    val sv = server_a()
+    val a = connect(cl, "a.example").unwrap()
+    val b = accept_paused(sv).unwrap()
+
+    meet(a, b)
+
+    var got: [16]u8
+
+    for i in 0..<3
+        assert(b.handshake().unwrap() == Step.Wants)
+
+        b.receive(got[0..<16]).unwrap() match
+            Wants -> ()
+            _ -> assert(false, "a paused session had plaintext")
+
+        b.send("early".bytes).unwrap() match
+            Wants -> ()
+            Took(_) -> assert(false, "a paused session took plaintext")
+
+        val hello = b.client_hello().unwrap()
+
+        assert(hello.server_name == Some("a.example"))
+        assert_eq(hello.protocols.len(), 1)
+    end for
+
+    b.proceed(sv).unwrap()
+
+    assert(b.client_hello().is_none(), "a session was still paused after its server was chosen")
+
+    settle(a, b).unwrap()
+
+    assert(b.client_hello().is_none())
+
+// -- the choice ---------------------------------------------------------------------------------------
+
+// One whole connection to `host` through `front`, answered by `chosen`.
+private chosen_for(cl: &sync Client, front: &sync Server, chosen: &sync Server, host: string) -> Result[(&Stream, &Stream), Error]
+    val a = connect(cl, host)?
+    val b = accept_paused(front)?
+
+    meet(a, b)
+    b.proceed(chosen)?
+    settle(a, b)?
+
+    Ok((a, b))
+end chosen_for
+
+@test
+the_chosen_servers_certificate_is_the_one_presented()
+    for version in [Version.Tls12, Version.Tls13]
+        val cl = speaking(version)
+        val one = server_a()
+        val two = server_b()
+
+        val (a, _) = chosen_for(cl, one, one, "a.example").unwrap()
+        val (b, served) = chosen_for(cl, one, two, "b.example").unwrap()
+
+        assert(is(a.version(), version))
+        assert(is(b.version(), version))
+
+        // Bytes cross under the chosen server's keys.
+        served.send("hello".bytes).unwrap()
+        pump(served, b)
+
+        var got: [16]u8
+
+        b.receive(got[0..<16]).unwrap() match
+            Data(n) -> assert_eq(from_utf8_unchecked(got[0..<n]), "hello")
+            _ -> assert(false, "nothing crossed a session with a chosen server")
+
+        // **What shows the test can tell them apart**: the other certificate is refused for its name.
+        val wrong = chosen_for(cl, one, two, "a.example")
+
+        assert(wrong.is_err(), "the wrong certificate passed for the right one")
+        assert_eq(wrong.unwrap_err().verify, c.X509_V_ERR_HOSTNAME_MISMATCH)
+
+@test
+the_protocol_is_chosen_from_the_chosen_servers_list()
+    for version in [Version.Tls12, Version.Tls13]
+        val cl = speaking(version)
+
+        cl.offer(["http/1.1", "h2"]).unwrap()
+
+        val one = server_a()
+        val two = server_b()
+        val plain = server_b()
+
+        one.offer(["http/1.1"]).unwrap()
+        two.offer(["h2"]).unwrap()
+
+        val (a, at_a) = chosen_for(cl, one, two, "b.example").unwrap()
+
+        assert(a.protocol() == Some("h2"))
+        assert(at_a.protocol() == Some("h2"))
+
+        // A server that offers nothing negotiates nothing, whatever the first one offered.
+        val (b, _) = chosen_for(cl, one, plain, "b.example").unwrap()
+
+        assert(b.protocol().is_none(), "the first server's protocols outlived the choice")
+
+        // And one that shares nothing with the client fails the handshake.
+        val other = server_b()
+
+        other.offer(["acme-tls/1"]).unwrap()
+
+        assert(chosen_for(cl, one, other, "b.example").is_err(), "two ends with nothing in common agreed")
+
+@test
+a_choice_is_one_sessions_and_no_others()
+    val cl = trusting()
+    val front = server_a()
+    val two = server_b()
+
+    val a1 = connect(cl, "a.example").unwrap()
+    val b1 = accept_paused(front).unwrap()
+    val a2 = connect(cl, "b.example").unwrap()
+    val b2 = accept_paused(front).unwrap()
+
+    meet(a1, b1)
+    meet(a2, b2)
+
+    b2.proceed(two).unwrap()
+
+    assert(b1.client_hello().is_some(), "another session's choice ended this one's pause")
+
+    settle(a2, b2).unwrap()
+
+    // `accept` on the very server others pause on never pauses, and presents its own certificate.
+    val a3 = connect(cl, "a.example").unwrap()
+    val b3 = accept(front).unwrap()
+
+    settle(a3, b3).unwrap()
+
+    assert(b3.client_hello().is_none())
+
+    b1.proceed(front).unwrap()
+    settle(a1, b1).unwrap()
+
+@test
+the_version_range_is_the_chosen_servers()
+    val cl = trusting()
+    val old = server_a()
+    val new = server_a()
+    val any = server_a()
+
+    old.versions(Version.Tls12, Version.Tls12).unwrap()
+    new.versions(Version.Tls13, Version.Tls13).unwrap()
+
+    // Two ranges with nothing in common, each way round; and a ceiling that has to be lifted.
+    val (a, _) = chosen_for(cl, old, new, "a.example").unwrap()
+    val (b, _) = chosen_for(cl, new, old, "a.example").unwrap()
+    val (d, _) = chosen_for(cl, old, any, "a.example").unwrap()
+
+    assert(is(a.version(), Version.Tls13), "the first server's ceiling outlived the choice")
+    assert(is(b.version(), Version.Tls12), "the first server's floor outlived the choice")
+    assert(is(d.version(), Version.Tls13), "the first server's ceiling outlived a choice with none")
+
+    assert(chosen_for(speaking(Version.Tls12), any, new, "a.example").is_err(), "a client below the chosen server's floor was served")
+
+@test
+the_chosen_server_is_sealed_and_outlives_every_name_for_it()
+    val cl = trusting()
+
+    cl.offer(["h2"]).unwrap()
+
+    val a = connect(cl, "b.example").unwrap()
+    val b = orphaned(a)
+
+    settle(a, b).unwrap()
+
+    assert(b.protocol() == Some("h2"))
+
+// A session paused on one server and given another, both of which have no other name by the end.
+private orphaned(a: &Stream) -> &Stream
+    val front = server_a()
+    val two = server_b()
+
+    two.offer(["h2"]).unwrap()
+
+    val b = accept_paused(front).unwrap()
+
+    meet(a, b)
+    b.proceed(two).unwrap()
+
+    assert(two.offer(["http/1.1"]).is_err(), "a server in use took a new setting")
+
+    b
+end orphaned
+
+// -- what cannot be answered --------------------------------------------------------------------------
+
+@test
+only_a_paused_session_can_be_answered()
+    val sv = server_a()
+    val cl = trusting()
+
+    // Before the ClientHello.
+    val a = connect(cl, "a.example").unwrap()
+    val b = accept_paused(sv).unwrap()
+
+    assert(said(b.proceed(sv)).starts_with("the ClientHello has not arrived"))
+    assert(said(b.refuse(112)).starts_with("the ClientHello has not arrived"))
+
+    meet(a, b)
+    b.proceed(sv).unwrap()
+
+    // Twice, and then after the handshake. **Neither does the session any harm.**
+    assert(said(b.proceed(server_b())).starts_with("a server has already been chosen"))
+    assert(said(b.refuse(112)).starts_with("a server has already been chosen"))
+
+    settle(a, b).unwrap()
+
+    assert(said(b.proceed(server_b())).starts_with("a server has already been chosen"))
+    assert(said(b.refuse(112)).starts_with("a server has already been chosen"))
+
+    // Never on a session that was not made to pause, at either end.
+    val x = connect(cl, "a.example").unwrap()
+    val y = accept(sv).unwrap()
+
+    assert(said(y.proceed(sv)).starts_with("only a session made by accept_paused"))
+    assert(said(y.refuse(112)).starts_with("only a session made by accept_paused"))
+    assert(said(x.proceed(sv)).starts_with("only a session made by accept_paused"))
+
+    settle(x, y).unwrap()
+
+@test
+a_refusal_reaches_the_client_as_its_alert()
+    for version in [Version.Tls12, Version.Tls13]
+        for alert in [112u8, 120u8, 80u8]
+            val a = connect(speaking(version), "a.example").unwrap()
+            val b = accept_paused(server_a()).unwrap()
+
+            meet(a, b)
+            b.refuse(alert).unwrap()
+
+            assert(b.client_hello().is_none(), "a refused session was still paused")
+
+            pump(b, a)
+
+            val seen = a.handshake()
+
+            assert(seen.is_err(), "a refused client went on")
+
+            // OpenSSL's reason for an alert it was sent is 1000 and the alert's number.
+            assert_eq(seen.unwrap_err().code & 0x7fffff, 1000 + u64(alert))
+
+            // The session says the same of itself however often it is asked, and whatever is asked.
+            var got: [16]u8
+
+            for i in 0..<2
+                assert_eq(refused(b.handshake()), s"this end refused the session (TLS alert ${alert})")
+                assert(b.receive(got[0..<16]).is_err())
+                assert(b.send("more".bytes).is_err())
+
+            assert(said(b.proceed(server_a())).starts_with("this session has already been refused"))
+            assert(said(b.refuse(112)).starts_with("this session has already been refused"))
+            assert_eq(b.waiting(), 0)
+
+@test
+an_alert_that_is_no_refusal_is_not_sent()
+    val sv = server_a()
+    val a = connect(trusting(), "a.example").unwrap()
+    val b = accept_paused(sv).unwrap()
+
+    meet(a, b)
+
+    assert(said(b.refuse(0)).ends_with("does not refuse a session"))
+    assert(said(b.refuse(90)).ends_with("does not refuse a session"))
+    assert(b.client_hello().is_some(), "a refusal that was refused ended the pause")
+
+    b.proceed(sv).unwrap()
+    settle(a, b).unwrap()
+
+@test
+an_alert_openssl_does_not_have_ends_the_session_and_says_nothing_was_sent()
+    val b = accept_paused(server_a()).unwrap()
+
+    meet(connect(trusting(), "a.example").unwrap(), b)
+
+    assert(said(b.refuse(7)).ends_with("has no TLS alert 7 to send"))
+    assert_eq(b.waiting(), 0)
+    assert(b.handshake().is_err(), "a session that was ended went on")
+    assert(b.client_hello().is_none())
+
+// -- how the hello arrives ----------------------------------------------------------------------------
+
+@test
+a_hello_one_byte_at_a_time_pauses_at_the_last()
+    val sv = server_b()
+    val a = connect(trusting(), "b.example").unwrap()
+    val b = accept_paused(server_a()).unwrap()
+
+    a.handshake().unwrap()
+
+    val sent = wire(a)
+
+    for i in 0..<sent.len()
+        assert(b.client_hello().is_none(), "a session paused on part of a ClientHello")
+
+        b.incoming(sent.view()[i..<(i + 1)]).unwrap()
+
+        assert(b.handshake().unwrap() == Step.Wants)
+
+    assert(b.client_hello().unwrap().server_name == Some("b.example"))
+
+    b.proceed(sv).unwrap()
+    settle(a, b).unwrap()
+
+// The same bytes in records of `size`.
+private in_records(payload: []const u8, size: usize) -> Buf[u8]
+    var out: Buf[u8] = buf()
+    var i: usize = 0
+
+    while i < payload.len
+        val n = if payload.len - i < size then payload.len - i else size
+
+        out.extend([22, 3, 1])
+        push16(&out, n)
+        out.extend(payload[i..<(i + n)])
+
+        i += n
+
+    out
+end in_records
+
+@test
+a_hello_split_over_many_records_is_one_hello()
+    for size in [1usize, 5, 100]
+        val sv = server_b()
+        val cl = trusting()
+
+        cl.offer(["h2"]).unwrap()
+        sv.offer(["h2"]).unwrap()
+
+        val a = connect(cl, "b.example").unwrap()
+        val b = accept_paused(server_a()).unwrap()
+
+        a.handshake().unwrap()
+
+        val sent = wire(a)
+
+        // One record, so what is behind its five bytes is the whole message.
+        assert_eq(usize(sent[3]) * 256 + usize(sent[4]), sent.len() - 5)
+
+        b.incoming(in_records(sent.view()[5..<sent.len()], size).view()).unwrap()
+
+        assert(b.handshake().unwrap() == Step.Wants)
+
+        val hello = b.client_hello().unwrap()
+
+        assert(hello.server_name == Some("b.example"))
+        assert_eq(hello.protocols.len(), 1)
+
+        b.proceed(sv).unwrap()
+        settle(a, b).unwrap()
+
+// -- a hello no client sends --------------------------------------------------------------------------
+
+private push16(out: *Buf[u8], n: usize)
+    out.push(u8(n / 256))
+    out.push(u8(n % 256))
+end push16
+
+private extension(ty: usize, body: Buf[u8]) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    push16(&out, ty)
+    push16(&out, body.len())
+    out.extend(body.view())
+
+    out
+end extension
+
+// A list of names: each a type, a length and the name.
+private names(entries: []const Buf[u8]) -> Buf[u8]
+    var list: Buf[u8] = buf()
+
+    for e in entries
+        list.extend(e.view())
+
+    var out: Buf[u8] = buf()
+
+    push16(&out, list.len())
+    out.extend(list.view())
+
+    out
+end names
+
+private entry(ty: u8, name: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.push(ty)
+    push16(&out, name.len)
+    out.extend(name)
+
+    out
+end entry
+
+private named(name: []const u8) -> Buf[u8] = names([entry(0, name)])
+
+private bytes(b: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(b)
+
+    out
+end bytes
+
+private filled(n: usize, b: u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    for i in 0..<n
+        out.push(b)
+
+    out
+end filled
+
+// The message: a ClientHello of one cipher suite and these extensions.
+private message(extensions: []const Buf[u8]) -> Buf[u8]
+    var all: Buf[u8] = buf()
+
+    for e in extensions
+        all.extend(e.view())
+
+    var body: Buf[u8] = buf()
+
+    body.extend([3, 3])
+    body.extend(filled(32, 7).view())
+    body.extend([0, 0, 2, 0xc0, 0x2b, 1, 0])
+    push16(&body, all.len())
+    body.extend(all.view())
+
+    var out: Buf[u8] = buf()
+
+    out.push(1)
+    out.push(u8(body.len() / 65536))
+    push16(&out, body.len() % 65536)
+    out.extend(body.view())
+
+    out
+end message
+
+private raw_hello(extensions: []const Buf[u8]) -> Buf[u8] = in_records(message(extensions).view(), 16384)
+
+// What a session shows for these bytes, which have to pause it.
+private shown_for(sent: Buf[u8]) -> ClientHello
+    val b = accept_paused(server_a()).unwrap()
+
+    b.incoming(sent.view()).unwrap()
+
+    assert(b.handshake().unwrap() == Step.Wants)
+
+    b.client_hello().expect("a well-formed ClientHello did not pause the session")
+end shown_for
+
+// The alert these bytes are refused with, **by a session that never paused on them**.
+private refused_with(sent: Buf[u8], why: string) -> int
+    val b = accept_paused(server_a()).unwrap()
+
+    b.incoming(sent.view()).unwrap()
+
+    val first = refused(b.handshake())
+
+    assert(first.starts_with(why), first)
+    assert(b.client_hello().is_none(), "a malformed ClientHello was shown")
+
+    val alert = alert_from(b)
+
+    assert_eq(refused(b.handshake()), first)
+    assert(b.proceed(server_a()).is_err(), "a malformed ClientHello was answered")
+
+    alert
+end refused_with
+
+@test
+a_malformed_server_name_is_refused_and_never_shown()
+    val why = "the client's server name is malformed"
+    val decode_error = 50
+    val unrecognized_name = 112
+
+    // Nothing, half a length, an empty list, and a list whose length is one short and one long.
+    for body in [bytes([]), bytes([0]), bytes([0, 0]), bytes([0, 3, 0, 0, 1, 97]), bytes([0, 5, 0, 0, 1, 97])]
+        assert_eq(refused_with(raw_hello([extension(0, body)]), why), decode_error)
+
+    // A name whose own length is one short and one long, and an entry cut off in its length.
+    for body in [bytes([0, 5, 0, 0, 1, 97, 98]), bytes([0, 4, 0, 0, 2, 97]), bytes([0, 2, 0, 0])]
+        assert_eq(refused_with(raw_hello([extension(0, body)]), why), decode_error)
+
+    // The longest length there is, over a name that is not there.
+    assert_eq(refused_with(raw_hello([extension(0, bytes([0, 4, 0, 255, 255, 97]))]), why), decode_error)
+
+    // An empty name, two names, two names of which one is of an unknown type, and that type alone.
+    assert_eq(refused_with(raw_hello([extension(0, named("".bytes))]), why), decode_error)
+    assert_eq(refused_with(raw_hello([extension(0, names([entry(0, "a.example".bytes), entry(0, "b.example".bytes)]))]), why), decode_error)
+    assert_eq(refused_with(raw_hello([extension(0, names([entry(0, "a.example".bytes), entry(1, "b".bytes)]))]), why), decode_error)
+    assert_eq(refused_with(raw_hello([extension(0, names([entry(1, "a.example".bytes)]))]), why), decode_error)
+
+    // Framed as it should be, and not a name: a NUL first, inside and last, a byte that is not ASCII,
+    // and one byte more than a name can have.
+    for name in [bytes([0]), bytes([97, 0, 98]), bytes([97, 0]), bytes([97, 0xc3, 0xa9]), bytes([128]), filled(256, 97)]
+        assert_eq(refused_with(raw_hello([extension(0, named(name.view()))]), why), unrecognized_name)
+
+@test
+the_longest_and_the_shortest_server_names_are_shown()
+    assert_eq(shown_for(raw_hello([extension(0, named("a".bytes))])).server_name.unwrap(), "a")
+    assert_eq(shown_for(raw_hello([extension(0, named(bytes([127]).view()))])).server_name.unwrap().len, 1)
+
+    val longest = shown_for(raw_hello([extension(0, named(filled(255, 97).view()))])).server_name.unwrap()
+
+    assert_eq(longest, text(filled(255, 97)))
+
+@test
+a_malformed_protocol_list_is_refused_and_never_shown()
+    val why = "the client's list of application protocols is malformed"
+    val decode_error = 50
+
+    // Nothing, half a length, an empty list, a list whose length is one short and one long.
+    for body in [bytes([]), bytes([0]), bytes([0, 0]), bytes([0, 2, 2, 104, 50]), bytes([0, 4, 2, 104, 50])]
+        assert_eq(refused_with(raw_hello([extension(16, body)]), why), decode_error)
+
+    // A name running past the list, by one and by as much as it can; and an empty name alone, first,
+    // between two others, and last.
+    for body in [bytes([0, 2, 2, 104]), bytes([0, 2, 255, 104]), bytes([0, 5, 2, 104, 50, 1, 1, 1]), bytes([0, 4, 2, 104, 50, 1]), bytes([0, 1, 0]), bytes([0, 3, 0, 1, 97]), bytes([0, 5, 1, 97, 0, 1, 98]), bytes([0, 3, 1, 97, 0])]
+        assert_eq(refused_with(raw_hello([extension(16, body)]), why), decode_error)
+
+    // A good name beside it does not save it.
+    assert_eq(refused_with(raw_hello([extension(0, named("a.example".bytes)), extension(16, bytes([0, 0]))]), why), decode_error)
+
+@test
+protocols_are_raw_bytes_and_every_length_they_can_have_is_shown()
+    var body: Buf[u8] = buf()
+
+    body.extend([1, 4, 2, 0xff, 0, 1, 0, 255])
+    body.extend(filled(255, 120).view())
+
+    val hello = shown_for(raw_hello([extension(16, names([body]))]))
+
+    assert(hello.server_name.is_none())
+    assert_eq(hello.protocols.len(), 4)
+    assert(hello.protocols[0].view() == [4])
+    assert(hello.protocols[1].view() == [0xff, 0])
+    assert(hello.protocols[2].view() == [0])
+    assert(hello.protocols[3].view() == filled(255, 120).view())
+
+@test
+a_list_as_long_as_a_hello_can_carry_is_shown_whole()
+    var body: Buf[u8] = buf()
+
+    // All of a hello's extensions together are 65,535 bytes at most, and the headers around a list
+    // take six of them.
+    for i in 0..<32764
+        body.extend([1, u8(i % 256)])
+
+    val hello = shown_for(raw_hello([extension(16, names([body]))]))
+
+    assert_eq(hello.protocols.len(), 32764)
+    assert_eq(hello.protocols[32763][0], u8(32763 % 256))
+
+@test
+a_hello_over_openssls_limit_never_pauses_a_session()
+    val b = accept_paused(server_a()).unwrap()
+
+    // The header of a message of 131,397 bytes, one over; its first bytes are enough.
+    b.incoming([22, 3, 1, 0, 6, 1, 2, 1, 69, 3, 3]).unwrap()
+
+    assert(b.handshake().is_err(), "a ClientHello over the limit was waited for")
+    assert(b.client_hello().is_none())
+
+    // And one at the limit is waited for.
+    val d = accept_paused(server_a()).unwrap()
+
+    d.incoming([22, 3, 1, 0, 6, 1, 2, 1, 68, 3, 3]).unwrap()
+
+    assert(d.handshake().unwrap() == Step.Wants)
+    assert(d.client_hello().is_none())
+
+@test
+bytes_that_are_not_tls_never_pause_a_session()
+    val b = accept_paused(server_a()).unwrap()
+
+    b.incoming("GET / HTTP/1.1\r\nHost: a.example\r\n\r\n".bytes).unwrap()
+
+    assert(b.handshake().is_err())
+    assert(b.client_hello().is_none())
+
+// -- a client asked to try again ----------------------------------------------------------------------
+
+// `SSL_CTRL_SET_GROUPS_LIST`: which key exchanges an end will use, the first of them being the one a
+// client guesses at.
+private groups(s: &Stream, list: string)
+    val text = cstring(list)
+
+    assert_eq(c.ssl_ctrl(s.ssl, 92, 0, text.ptr), 1)
+end groups
+
+// A TLS 1.3 pair at the point where the server has asked the client to try again.
+private asked_again(front: &sync Server, chosen: &sync Server) -> (&Stream, &Stream)
+    val cl = speaking(Version.Tls13)
+
+    cl.offer(["h2"]).unwrap()
+
+    val a = connect(cl, "b.example").unwrap()
+    val b = accept_paused(front).unwrap()
+
+    groups(a, "P-256:X25519")
+    groups(b, "X25519")
+
+    assert(meet(a, b).server_name == Some("b.example"))
+
+    b.proceed(chosen).unwrap()
+
+    assert(b.handshake().unwrap() == Step.Wants)
+
+    val retry = wire(b)
+
+    // RFC 8446 section 4.1.3: a ServerHello with this in its random is a HelloRetryRequest.
+    assert(retry.view()[11..<15] == [0xcf, 0x21, 0xad, 0x74], "the server did not ask for a retry")
+
+    a.incoming(retry.view()).unwrap()
+    a.handshake().unwrap()
+
+    (a, b)
+end asked_again
+
+@test
+a_retry_in_tls_13_does_not_pause_twice()
+    val (a, b) = asked_again(server_a(), server_b())
+
+    pump(a, b)
+
+    b.handshake().unwrap()
+
+    assert(b.client_hello().is_none(), "the second ClientHello paused the session again")
+
+    pump(b, a)
+    settle(a, b).unwrap()
+
+// `sent` with the one place that reads `from` reading `to`, which is as long.
+private edited(sent: Buf[u8], from: string, to: string) -> Buf[u8]
+    var out = bytes(sent.view())
+    var found = 0
+
+    for i in 0..(sent.len() - from.len)
+        if sent.view()[i..<(i + from.len)] == from.bytes
+            found += 1
+
+            for j in 0..<to.len
+                out[i + j] = to.bytes[j]
+
+    assert_eq(found, 1)
+
+    out
+end edited
+
+@test
+a_second_hello_that_asks_for_something_else_is_refused()
+    for (from, to) in [("b.example", "a.example"), ("h2", "h3")]
+        val (a, b) = asked_again(server_a(), server_b())
+
+        b.incoming(edited(wire(a), from, to).view()).unwrap()
+
+        assert(refused(b.handshake()).starts_with("the client's second ClientHello asks for a different"))
+
+        // `illegal_parameter`, behind whatever else the server had to say.
+        val last = wire(b)
+
+        assert_eq(last[last.len() - 1], 47)
+        assert_eq(last[last.len() - 2], 2)
+
+// -- resumption ---------------------------------------------------------------------------------------
+
+// One whole connection, offering `offered` if there is one: the session it left, and whether it resumed.
+private visit(cl: &sync Client, front: &sync Server, chosen: &sync Server, host: string, offered: Option[&sync Session]) -> (Option[&sync Session], bool)
+    val a = connect(cl, host).unwrap()
+    val b = accept_paused(front).unwrap()
+
+    offered match
+        Some(s) -> a.resume(s).unwrap()
+        None -> ()
+
+    meet(a, b)
+    b.proceed(chosen).unwrap()
+    settle(a, b).unwrap()
+
+    var got: [64]u8
+
+    a.receive(got[0..<64]).unwrap()
+
+    val made = (a.session(), b.reused())
+
+    assert(a.reused() == b.reused(), "the two ends disagreed about a resumption")
+
+    a.close()
+    pump(a, b)
+    b.close()
+    pump(b, a)
+
+    made
+end visit
+
+// Whether a session made under `first` resumes when `second` is chosen.
+private resumes(cl: &sync Client, front: &sync Server, first: &sync Server, second: &sync Server) -> bool
+    val (left, _) = visit(cl, front, first, "a.example", None)
+
+    // **The host is the second server's where the certificates differ**, as it is for the client that
+    // would be taken in.
+    val host = if chosen_for(cl, front, second, "a.example").is_ok() then "a.example" else "b.example"
+    val (_, again) = visit(cl, front, second, host, left)
+
+    again
+end resumes
+
+@test
+a_session_does_not_resume_under_another_certificate()
+    for version in [Version.Tls12, Version.Tls13]
+        for tickets in [true, false]
+            val front = server_a()
+
+            front.tickets(tickets).unwrap()
+
+            val one = server_a()
+            val two = server_b()
+
+            one.tickets(tickets).unwrap()
+            two.tickets(tickets).unwrap()
+
+            assert(!resumes(speaking(version), front, one, two), "a session made under one certificate resumed under another")
+
+            // The same one again resumes, and so does a server made anew from the same certificate.
+            assert(resumes(speaking(version), front, one, one), "a session did not resume under its own certificate")
+
+            val remade = server_a()
+
+            remade.tickets(tickets).unwrap()
+
+            assert(resumes(speaking(version), front, one, remade), "a session did not resume after its server was made again")
+
+@test
+servers_given_one_id_context_resume_each_others_sessions()
+    // What the default is there to prevent, and **what shows the test above could fail**: nothing but
+    // the id context stands between two servers chosen by one.
+    for version in [Version.Tls12, Version.Tls13]
+        val one = server_a()
+        val two = server_b()
+        val three = server_b()
+
+        one.session_id_context("pool".bytes).unwrap()
+        two.session_id_context("pool".bytes).unwrap()
+        three.session_id_context("other".bytes).unwrap()
+
+        assert(resumes(speaking(version), server_a(), one, two), "two servers of one id context did not resume each other's session")
+        assert(!resumes(speaking(version), server_a(), one, three), "the id context a server was given was not used")
+
+@test
+the_chosen_server_says_whether_tickets_are_issued()
+    val with = server_a()
+    val without = server_a()
+    val front = server_a()
+    val front_without = server_a()
+
+    without.tickets(false).unwrap()
+    front_without.tickets(false).unwrap()
+
+    // With no cache behind it, a ticket is the only thing that resumes.
+    front.no_session_cache().unwrap()
+    front_without.no_session_cache().unwrap()
+
+    for version in [Version.Tls12, Version.Tls13]
+        assert(resumes(speaking(version), front_without, with, with), "the first server's setting outlived the choice")
+        assert(!resumes(speaking(version), front, without, without), "a server that issues no tickets issued one")
+
+private same_byte(b: u8) -> Buf[u8] = filled(80, b)
+
+@test
+the_ticket_keys_and_the_cache_are_the_first_servers()
+    // Two fronts sharing keys resume each other's sessions, though the chosen servers' keys differ.
+    val one = server_a()
+    val two = server_a()
+    val a = server_a()
+    val b = server_a()
+
+    one.ticket_keys(same_byte(7).view()).unwrap()
+    two.ticket_keys(same_byte(7).view()).unwrap()
+    a.ticket_keys(same_byte(8).view()).unwrap()
+    b.ticket_keys(same_byte(9).view()).unwrap()
+
+    val cl = trusting()
+    val (left, _) = visit(cl, one, a, "a.example", None)
+    val (_, again) = visit(cl, two, b, "a.example", left)
+
+    assert(again, "two fronts sharing ticket keys did not resume each other's session")
+
+    // And two that do not share them do not, though the chosen server is the same.
+    val (kept, _) = visit(cl, server_a(), a, "a.example", None)
+    val (_, other) = visit(cl, server_a(), a, "a.example", kept)
+
+    assert(!other, "a ticket was read under a key it was not made with")
+
+// -- many at once -------------------------------------------------------------------------------------
+
+private connections(cl: &sync Client, front: &sync Server, two: &sync Server, rounds: int) -> int
+    var good = 0
+
+    for i in 0..<rounds
+        val host = if i % 2 == 0 then "a.example" else "b.example"
+        val a = connect(cl, host).unwrap()
+        val b = accept_paused(front).unwrap()
+        val hello = meet(a, b)
+
+        // Every fifth is dropped where it stands.
+        if i % 5 == 4 then continue
+
+        b.proceed(if hello.server_name == Some("b.example") then two else front).unwrap()
+
+        if settle(a, b).is_err() then continue
+
+        if a.protocol() == Some(if i % 2 == 0 then "http/1.1" else "h2") then good += 1
+
+    good
+end connections
+
+@test
+sessions_on_eight_threads_choose_between_shared_servers()
+    val cl = trusting()
+    val front = server_a()
+    val two = server_b()
+
+    cl.offer(["h2", "http/1.1"]).unwrap()
+    front.offer(["http/1.1"]).unwrap()
+    two.offer(["h2"]).unwrap()
+
+    val good = scope((s) ->
+        var ts: Buf[ScopedThread[int]] = buf()
+
+        for i in 0..<8
+            ts.push(s.spawn(() -> connections(cl, front, two, 10)))
+
+        var n = 0
+
+        for t in ts
+            n += t.join()
+
+        n)
+
+    assert_eq(good, 64)

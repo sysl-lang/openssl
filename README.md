@@ -127,6 +127,53 @@ two ends with nothing in common fail the handshake, which is what RFC 7301 asks 
 `None` from `protocol()` is an ordinary answer: a peer that offered nothing, or supports no ALPN at
 all, leaves it unset and the connection is fine.
 
+### Several names, or a certificate chosen per connection
+
+`accept_paused(of)` is `accept` for a server that cannot say which certificate to present until it has
+heard what the client wants. The session waits once the whole ClientHello has arrived, shows the server
+name (SNI) and the protocols the client asked for, and goes on with the server chosen then:
+
+```sysl
+val a = server(a_certificate_pem, a_key_pem)?
+val b = server(b_certificate_pem, b_key_pem)?
+
+val s = accept_paused(a)?
+
+loop
+    val step = s.handshake()?
+
+    s.client_hello() match
+        Some(hello) ->
+            if hello.server_name == Some("b.example") then s.proceed(b)? else s.proceed(a)?
+            continue
+        None -> ()
+
+    // ... drain `outgoing`; if `step` is `Done` stop, and otherwise feed `incoming`
+```
+
+- **`handshake` answers `Wants` both while bytes are missing and while the session is paused**;
+  `client_hello()` is `Some` only in the second case.
+- **Nothing of OpenSSL's is on the stack and no lock is held while a session waits**, so the choice may
+  take its time: read a file, ask a store, make a certificate. Other sessions are not held up.
+- **`proceed(with)` gives the session `with`'s certificate, protocols, version range and `tickets`
+  setting.** `refuse(alert)` ends it with a fatal alert instead: 112 is `unrecognized_name`.
+- **The ticket keys and the session cache stay those of the server given to `accept_paused`**, because
+  OpenSSL keeps them with the context a session was made from. Set `ticket_keys`, `session_cache` and
+  `no_session_cache` there; on a server given to `proceed` they do nothing.
+- **A session made under one certificate does not resume under another.** Unless the chosen server was
+  given a `session_id_context`, the session is bound to the SHA-256 of its certificate. Servers given
+  the *same* id context do resume each other's sessions, so give those chosen between different ones.
+- **`server_name` is what the client sent**, 1 to 255 bytes of ASCII with no NUL: fold its case and drop
+  a trailing dot before comparing, and do not take it for a host name. Protocols are raw bytes.
+- **A malformed name or protocol list never pauses**: the handshake fails, and the client is sent
+  `decode_error` for a broken frame, an empty name, two names, an empty protocol or an empty list, and
+  `unrecognized_name` for a name over 255 bytes or holding a NUL or a byte that is not ASCII. A second
+  ClientHello (a TLS 1.3 retry) does not pause again, and is refused with `illegal_parameter` if it asks
+  for another name or other protocols.
+- **What a client can make a waiting session hold is bounded**: OpenSSL takes a ClientHello of at most
+  131,396 bytes, and the session copies at most 255 bytes of name and 65,529 of protocol list. How much
+  more ciphertext to feed while it waits, and for how long, is the caller's to limit.
+
 ### Protocol versions
 
 TLS 1.2 is the default floor at both ends. `min_version(v)`, `max_version(v)` and `versions(min, max)`
@@ -372,7 +419,7 @@ sudo pacman -S openssl          # Arch
 
 ## Testing
 
-`sysl test .` — 197 tests, **none of which needs a network.**
+`sysl test .` — 237 tests, **none of which needs a network.**
 
 **The primitives are checked against the documents that define them, not against the `openssl`
 command** — two views of one library agree with each other's mistakes.
@@ -407,6 +454,10 @@ ways and is offered from eight at once. Every new setting was broken on purpose 
 red. A program sharing both contexts across eight threads with a session offered from each is net zero
 on the counted heap (`SYSL_COUNT_ALLOCS=1`).
 
+The ClientHello tests drive a real client for the choice itself (certificate, protocol and version range,
+under TLS 1.2 and 1.3), carry its bytes by hand one at a time, in small records and edited in flight, and
+write out byte by byte the malformed hellos no client sends, checking the alert each is answered with.
+
 That is the memory-BIO design paying for itself twice over. The client tests drive the real OpenSSL
 through the real buffers with only the peer missing. The server tests stand a `Client` and a `Server`
 up **in one process and cross their buffers by hand**: a complete handshake, a self-signed
@@ -430,7 +481,7 @@ than assumed.
 
 ## What is missing
 
-A ticket-key rotation callback (see above for why there is none), client certificates, SNI callbacks on the server side, and building a key from a
+A ticket-key rotation callback (see above for why there is none), client certificates, and building a key from a
 JWKS document's `n`/`e` or `x`/`y` rather than from PEM. None is hard; none has a consumer yet.
 
 Among the primitives, deliberately:

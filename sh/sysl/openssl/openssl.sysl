@@ -204,6 +204,24 @@ private bound(ctx: *c.SslCtx, min: Version, max: Version) -> Result[unit, Error]
     pin(ctx, c.SSL_CTRL_SET_MAX_PROTO_VERSION, max)
 end bound
 
+// Give a session the options and the version range of a context, which it otherwise has only from the
+// context it was made from. **The ceiling is lifted first**, so that neither bound is judged against one
+// that is about to go.
+private carry(from: *c.SslCtx, to: *c.Ssl) -> Result[unit, Error]
+    val options = c.ctx_get_options(from)
+
+    c.ssl_clear_options(to, c.ssl_get_options(to) & ~options)
+    c.ssl_set_options(to, options)
+
+    val min = c.ctx_ctrl(from, c.SSL_CTRL_GET_MIN_PROTO_VERSION, 0, null)
+    val max = c.ctx_ctrl(from, c.SSL_CTRL_GET_MAX_PROTO_VERSION, 0, null)
+
+    if c.ssl_ctrl(to, c.SSL_CTRL_SET_MAX_PROTO_VERSION, 0, null) != 1 || c.ssl_ctrl(to, c.SSL_CTRL_SET_MIN_PROTO_VERSION, min, null) != 1 || c.ssl_ctrl(to, c.SSL_CTRL_SET_MAX_PROTO_VERSION, max, null) != 1
+        return Err(fail(c.SSL_ERROR_SSL, "the chosen server's protocol versions were refused"))
+
+    Ok(())
+end carry
+
 // -- configuring a context that is shared ----------------------------------------------------------
 
 // **A context is configured before its first connection and never after**, and this is what holds
@@ -419,6 +437,9 @@ struct Stream
     // thing that differs is which context made it.
     private under: Under
 
+    // What a session made by `accept_paused` knows of its pause; `None` for every other session.
+    private choice: Option[&Choice]
+
     // Hand over ciphertext that arrived from the peer.
     incoming(&self, bytes: []const u8) -> Result[unit, Error]
         if bytes.len == 0 then return Ok(())
@@ -453,10 +474,109 @@ struct Stream
 
         val r = c.ssl_do_handshake(self.ssl)
 
-        if r == 1 then return self.checked()
+        if r == 1
+            // No ClientHello can follow, so what one would be held to need not be kept.
+            self.choice match
+                Some(made) -> made.forget()
+                None -> ()
+
+            return self.checked()
+        end if
 
         self.step_of(r)
     end handshake
+
+    // What the client asked for, while this session is paused for a server to be chosen: `None` before
+    // the ClientHello has arrived, once `proceed` or `refuse` has answered it, and for every session
+    // not made by `accept_paused`.
+    //
+    // **This is how a pause is told from a wait for bytes**, both of which `handshake` answers with
+    // `Wants`. Each call copies the protocols out afresh.
+    client_hello(&self) -> Option[ClientHello]
+        self.choice match
+            Some(made) -> if made.turn == Turn.Paused then Some(shown(made)) else None
+            None -> None
+
+    // Go on with a paused session as `with`: its certificate, protocols, versions and `tickets` setting,
+    // whatever the server given to `accept_paused` had. Then drive `handshake` as before.
+    //
+    // **Two things stay the first server's: the ticket keys and the session cache**, which OpenSSL keeps
+    // with the context a session was made from. So `ticket_keys`, `session_cache` and
+    // `no_session_cache` are set on the server `accept_paused` is given, and have no effect on one
+    // chosen here.
+    //
+    // **Servers chosen between share those keys, so what keeps their sessions apart is the id context.**
+    // Where `with` was given none by `session_id_context`, the session takes the SHA-256 of `with`'s
+    // certificate: it resumes only where that certificate is chosen again.
+    //
+    // Refused, changing nothing, unless the session is paused. **`with` is sealed from here on**, as
+    // `accept` seals a server, and lives as long as the session.
+    proceed(&self, with: &sync Server) -> Result[unit, Error]
+        val made = self.paused()?
+
+        c.err_clear_error()
+
+        with.gate.seal()
+
+        if c.ssl_set_ssl_ctx(self.ssl, with.ctx) == null
+            return Err(fail(c.SSL_ERROR_SSL, "could not change the server of a TLS session"))
+
+        self.under = Under.AsServer(with)
+
+        carry(with.ctx, self.ssl)?
+
+        if !with.named && c.ssl_set_session_id_context(self.ssl, &with.identity[0], 32) != 1
+            return Err(fail(c.SSL_ERROR_SSL, "the session id context was refused"))
+
+        made.turn = Turn.Chosen
+
+        Ok(())
+    end proceed
+
+    // End a paused session with this fatal alert, by its TLS number: 112 is `unrecognized_name`, 120
+    // `no_application_protocol`, 80 `internal_error`. **The alert is waiting in `outgoing` when this
+    // returns**, and every call that would go on with the session answers an `Error` from then on.
+    //
+    // Refused, changing nothing, unless the session is paused, and for 0 (`close_notify`) and 90
+    // (`user_canceled`), which a client does not read as a refusal. **A number OpenSSL has no alert for
+    // ends the session with nothing sent**, and is an `Error` saying so.
+    refuse(&self, alert: u8) -> Result[unit, Error]
+        val made = self.paused()?
+        val code = i32(alert)
+
+        if code == c.SSL_AD_CLOSE_NOTIFY || code == c.SSL_AD_USER_CANCELLED
+            return Err(Error(c.SSL_ERROR_SSL, 0, s"TLS alert ${code} does not refuse a session", 0))
+
+        made.turn = Turn.Refused
+        made.alert = code
+        made.why = "this end refused the session"
+
+        val before = self.waiting()
+
+        // The callback answers for the alert, so driving the handshake is what sends it.
+        c.ssl_do_handshake(self.ssl)
+        c.err_clear_error()
+
+        if self.waiting() == before
+            return Err(Error(c.SSL_ERROR_SSL, 0, s"the session was ended, and OpenSSL has no TLS alert ${code} to send", 0))
+
+        Ok(())
+    end refuse
+
+    // The pause this session is in, or why there is none to answer.
+    private paused(&self) -> Result[&Choice, Error]
+        val made = self.choice match
+            Some(made) -> made
+            None -> return Err(Error(c.SSL_ERROR_SSL, 0, "only a session made by accept_paused has a server to choose", 0))
+
+        val why = made.turn match
+            Paused -> return Ok(made)
+            Awaiting -> "the ClientHello has not arrived, so there is nothing to answer yet"
+            Chosen -> "a server has already been chosen for this session"
+            Refused -> "this session has already been refused"
+
+        Err(Error(c.SSL_ERROR_SSL, 0, why, 0))
+    end paused
 
     // Whether the handshake finished and the certificate was acceptable.
     //
@@ -640,7 +760,14 @@ struct Stream
     private step_of(&self, r: i32) -> Result[Step, Error]
         val reason = c.ssl_get_error(self.ssl, r)
 
-        if reason == c.SSL_ERROR_WANT_READ || reason == c.SSL_ERROR_WANT_WRITE
+        // **A refused session is asked about first.** OpenSSL knows only that the callback failed, and
+        // after the first time not even that: 3.5 goes on answering that it wants the callback.
+        self.choice match
+            Some(made) -> if made.turn == Turn.Refused then return Err(Error(c.SSL_ERROR_SSL, 0, s"${made.why} (TLS alert ${made.alert})", 0))
+            None -> ()
+
+        // **A session waiting for its server wants something too**, and `client_hello` says which.
+        if reason == c.SSL_ERROR_WANT_READ || reason == c.SSL_ERROR_WANT_WRITE || reason == c.SSL_ERROR_WANT_CLIENT_HELLO_CB
             return Ok(Step.Wants)
 
         if reason == c.SSL_ERROR_ZERO_RETURN
@@ -726,7 +853,7 @@ connect(of: &sync Client, host: string) -> Result[&Stream, Error]
     c.ssl_ctrl(ssl, c.SSL_CTRL_SET_TLSEXT_HOSTNAME, i64(c.TLSEXT_NAMETYPE_host_name), name.ptr)
     c.ssl_set_connect_state(ssl)
 
-    Ok(Stream(ssl, rbio, wbio, Under.AsClient(of)))
+    Ok(Stream(ssl, rbio, wbio, Under.AsClient(of), None))
 end connect
 
 // -- the protocols on offer -------------------------------------------------------------------------
@@ -768,6 +895,11 @@ struct Server
     // The protocol list. **Written only by `offer`, under the gate's lock and before the seal**, and
     // read by the callback only after it.
     private alpn: Alpn
+
+    // The SHA-256 of the certificate, and whether `session_id_context` has named this server something
+    // else: what a session that `proceed`s with it calls itself. Like `alpn`, settled before the seal.
+    private identity: [32]u8
+    private named: bool
 
     // Offer these application protocols, **most preferred first, and this end's order wins**.
     //
@@ -842,15 +974,21 @@ struct Server
     // What this server calls itself when it issues a session: **a session is resumed only by a server
     // with the same id context**, so two servers sharing ticket keys or a cache still refuse each
     // other's sessions when the contexts differ. At most 32 bytes, and at least one.
+    //
+    // **Servers that `proceed` chooses between want different ones, or none**: given the same, a session
+    // made under one's certificate resumes under the other's.
     session_id_context(*self, id: []const u8) -> Result[unit, Error]
         if id.len == 0 || id.len > c.SSL_MAX_SID_CTX_LENGTH
             return Err(Error(c.SSL_ERROR_SSL, 0, s"a session id context is 1 to ${c.SSL_MAX_SID_CTX_LENGTH} bytes, and this is ${id.len}", 0))
 
         val ctx = self.ctx
+        val me = self
 
         self.gate.configure(() ->
             if c.ctx_set_session_id_context(ctx, as_ptr(id), u32(id.len)) != 1
                 return Err(fail(c.SSL_ERROR_SSL, "the session id context was refused"))
+
+            me.named = true
 
             Ok(()))
     end session_id_context
@@ -967,7 +1105,7 @@ server(certificate: []const u8, key: []const u8) -> Result[&sync Server, Error]
 
     if ctx == null then return Err(fail(c.SSL_ERROR_SSL, "could not make a TLS context"))
 
-    val made: &sync Server = Server(ctx, gate(), Alpn(buf(), ptr_cast(0usize), 0))
+    val made: &sync Server = Server(ctx, gate(), Alpn(buf(), ptr_cast(0usize), 0), [0; 32], false)
 
     present(ctx, certificate)?
     unlock(ctx, key)?
@@ -978,6 +1116,12 @@ server(certificate: []const u8, key: []const u8) -> Result[&sync Server, Error]
     if c.ctx_check_private_key(ctx) != 1
         return Err(fail(c.SSL_ERROR_SSL, "the private key does not go with the certificate"))
 
+    if c.x509_digest(c.ctx_get0_certificate(ctx), c.sha256(), &made.identity[0], null) != 1
+        return Err(fail(c.SSL_ERROR_SSL, "the certificate could not be digested"))
+
+    // On every context rather than only one that pauses, since a session that has been given another
+    // context asks that one's callback. It lets a session made by `accept` straight through.
+    c.ctx_set_client_hello_cb(ctx, &hello_arrived, null)
     c.ctx_ctrl(ctx, c.SSL_CTRL_SET_MIN_PROTO_VERSION, i64(c.TLS1_2_VERSION), null)
 
     Ok(made)
@@ -1066,7 +1210,32 @@ end unlock
 // and asking a client for one is a different feature this package does not offer.
 //
 // **The first connection seals the context**: from here on its setters are refused.
-accept(of: &sync Server) -> Result[&Stream, Error]
+accept(of: &sync Server) -> Result[&Stream, Error] = begin(of, None)
+
+// Take a session from a peer that is connecting, and choose its server once the client has said what it
+// wants.
+//
+// The session starts as `accept`'s does and is driven the same way, until the whole ClientHello has
+// arrived. It then waits: `handshake` answers `Wants`, and `client_hello` answers what the client asked
+// for. **The caller decides in its own time, with no OpenSSL frame beneath it and no lock held**, and
+// says `proceed` with a server, which may be `of` itself, or `refuse`.
+//
+//     val s = accept_paused(usual)?
+//     // ... feed `incoming`, drive `handshake`, drain `outgoing`, and then:
+//     s.client_hello() match
+//         Some(hello) -> s.proceed(if hello.server_name == Some("b.example") then b else usual)?
+//         None -> ()                     // it wants more bytes
+//
+// **A ClientHello whose server name or protocol list is malformed never pauses**: the handshake fails,
+// with an alert for the client. `read_server_name` and `read_protocols` say what is refused. OpenSSL
+// takes at most 131,396 bytes of ClientHello, and of those a waiting session keeps a copy of one server
+// name (255 bytes) and one protocol list (65,529).
+//
+// **This seals `of`**, whose ticket keys and session cache the session uses whatever server is chosen.
+accept_paused(of: &sync Server) -> Result[&Stream, Error] = begin(of, Some(awaiting()))
+
+// Both kinds of accept: `choice` is the pause of a session that is to have one.
+private begin(of: &sync Server, choice: Option[&Choice]) -> Result[&Stream, Error]
     c.err_clear_error()
 
     of.gate.seal()
@@ -1088,5 +1257,14 @@ accept(of: &sync Server) -> Result[&Stream, Error]
     c.ssl_set_bio(ssl, rbio, wbio)
     c.ssl_set_accept_state(ssl)
 
-    Ok(Stream(ssl, rbio, wbio, Under.AsServer(of)))
-end accept
+    val made: &Stream = Stream(ssl, rbio, wbio, Under.AsServer(of), choice)
+
+    choice match
+        Some(to_make) ->
+            // The stream holds the box, and frees the session before it lets go.
+            if c.ssl_set_ex_data(ssl, 0, ptr_cast(&*to_make)) != 1
+                return Err(fail(c.SSL_ERROR_SSL, "could not prepare a TLS session to pause"))
+        None -> ()
+
+    Ok(made)
+end begin

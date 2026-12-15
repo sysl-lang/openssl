@@ -1,0 +1,201 @@
+// The ClientHello, and the pause in which a server is chosen from it.
+//
+// **The chooser does not run inside OpenSSL.** OpenSSL offers the ClientHello from a callback, in the
+// middle of `SSL_do_handshake`; a chooser called there would hold a C frame beneath it for as long as
+// it took to decide. So the callback here copies what the client asked for and answers
+// `SSL_CLIENT_HELLO_RETRY`, which unwinds the whole handshake. The session is then simply waiting, as it
+// waits for bytes, until `proceed` or `refuse` says how to go on.
+
+module sh.sysl.openssl
+
+import sh.sysl.openssl.c
+import sysl.text.from_utf8_unchecked
+import sysl.raw.ptr_cast
+import sysl.buf.{Buf, buf}
+
+// What a client asked for in the first message of its handshake.
+//
+// **Everything here is the client's own claim, and nothing about it has been checked but its form.**
+struct ClientHello
+    // The name the client wants to reach (RFC 6066), as it was sent: no case is folded and no trailing
+    // dot removed. `None` where it sent none. It is 1 to 255 bytes of ASCII with no NUL in it, and is
+    // otherwise anything at all -- it may not be a host name.
+    server_name: Option[string]
+
+    // The application protocols it offered (RFC 7301), in its order, each 1 to 255 raw bytes. Empty
+    // where it offered none.
+    protocols: Buf[Buf[u8]]
+end ClientHello
+
+// Where a session made by `accept_paused` has got to.
+private[openssl] enum Turn
+    Awaiting
+    Paused
+    Chosen
+    Refused
+end Turn
+
+// What such a session remembers between OpenSSL's callback and the caller's decision. **Boxed, so that
+// it does not move**: the callback reaches it by address, through the session's application data.
+private[openssl] struct Choice
+    turn: Turn
+    server_name: Option[string]
+
+    // The protocol list as it was sent, each name behind its length byte. **Kept in this form so that a
+    // waiting session holds no more than the client sent**: 32,764 one-byte names are a legal offer,
+    // and a buffer for each would be many times its size.
+    protocols: Buf[u8]
+
+    // The alert a refused session ended with, and why, once `turn` is `Refused`.
+    alert: i32
+    why: string
+
+    // Let go of the client's bytes.
+    forget(&self)
+        self.server_name = None
+        self.protocols = buf()
+end Choice
+
+private[openssl] awaiting() -> &Choice = Choice(Turn.Awaiting, None, buf(), 0, "")
+
+// Copy a waiting session's ClientHello out for a caller.
+private[openssl] shown(choice: &Choice) -> ClientHello
+    var protocols: Buf[Buf[u8]] = buf()
+    val list = choice.protocols.view()
+    var i: usize = 0
+
+    // The list was checked when it was kept, so every length in it is in bounds.
+    while i < list.len
+        val end_at = i + 1 + usize(list[i])
+        var name: Buf[u8] = buf()
+
+        name.extend(list[(i + 1)..<end_at])
+        protocols.push(name)
+
+        i = end_at
+    end while
+
+    ClientHello(choice.server_name, protocols)
+end shown
+
+private u16_at(b: []const u8, at: usize) -> usize = usize(b[at]) * 256 + usize(b[at + 1])
+
+// Read a `server_name` extension: the name, or the alert it is refused with.
+//
+// RFC 6066 section 3 is a list of typed names which may hold one of each type, and `host_name` is the
+// only type there has ever been. So anything but exactly one host name filling the extension is a
+// `decode_error`, as it is to OpenSSL, and so is an empty name, which the RFC's grammar does not have.
+// A name that is framed properly and cannot be a server's -- over 255 bytes, or holding a NUL or a byte
+// that is not ASCII -- is an `unrecognized_name`.
+private[openssl] read_server_name(ext: []const u8) -> Result[string, i32]
+    if ext.len < 5 || u16_at(ext, 0) != ext.len - 2 then return Err(c.SSL_AD_DECODE_ERROR)
+    if i32(ext[2]) != c.TLSEXT_NAMETYPE_host_name then return Err(c.SSL_AD_DECODE_ERROR)
+    if u16_at(ext, 3) != ext.len - 5 then return Err(c.SSL_AD_DECODE_ERROR)
+
+    val name = ext[5..<ext.len]
+
+    if name.len == 0 then return Err(c.SSL_AD_DECODE_ERROR)
+    if name.len > 255 then return Err(c.SSL_AD_UNRECOGNIZED_NAME)
+
+    for b in name
+        if b == 0 || b > 127 then return Err(c.SSL_AD_UNRECOGNIZED_NAME)
+
+    Ok(from_utf8_unchecked(name))
+end read_server_name
+
+// Read an `application_layer_protocol_negotiation` extension: the list inside it, checked, or the alert
+// it is refused with. RFC 7301 section 3.1 has neither an empty list nor an empty name.
+private[openssl] read_protocols(ext: []const u8) -> Result[[]const u8, i32]
+    if ext.len < 4 || u16_at(ext, 0) != ext.len - 2 then return Err(c.SSL_AD_DECODE_ERROR)
+
+    val list = ext[2..<ext.len]
+    var i: usize = 0
+
+    while i < list.len
+        val n = usize(list[i])
+
+        if n == 0 || n > list.len - i - 1 then return Err(c.SSL_AD_DECODE_ERROR)
+
+        i += 1 + n
+
+    Ok(list)
+end read_protocols
+
+// One extension of the ClientHello being processed, or `None` where the client did not send it. **The
+// bytes are OpenSSL's and last only as long as the callback.**
+private extension(ssl: *c.Ssl, ty: i32) -> Option[[]const u8]
+    var at: *u8 = ptr_cast(0usize)
+    var len: usize = 0
+
+    if c.client_hello_get0_ext(ssl, u32(ty), &at, &len) != 1 then return None
+
+    Some(at[0..<len])
+end extension
+
+// OpenSSL's ClientHello callback, installed on every server context.
+//
+// **It decides nothing for a session made by `accept`**, which has no `Choice` and goes straight on.
+// For one made by `accept_paused` OpenSSL calls it when the whole ClientHello has arrived, again each
+// time the handshake is driven while it waits, once more when a server has been chosen, and for the
+// second ClientHello of a TLS 1.3 retry.
+private[openssl] hello_arrived(ssl: *c.Ssl, alert: *i32, arg: *u8) -> i32
+    val at = c.ssl_get_ex_data(ssl, 0)
+
+    if at == null then return c.SSL_CLIENT_HELLO_SUCCESS
+
+    val choice: *Choice = ptr_cast(at)
+
+    if choice.turn == Turn.Paused then return c.SSL_CLIENT_HELLO_RETRY
+
+    if choice.turn == Turn.Refused
+        *alert = choice.alert
+
+        return c.SSL_CLIENT_HELLO_ERROR
+
+    read_hello(ssl, choice) match
+        Ok(answer) -> answer
+        Err(code) ->
+            choice.turn = Turn.Refused
+            choice.alert = code
+            *alert = code
+            c.SSL_CLIENT_HELLO_ERROR
+end hello_arrived
+
+// Keep what the client asked for, and say how OpenSSL goes on, or the alert the ClientHello is refused
+// with.
+//
+// **A ClientHello seen after the choice has to ask for what the choice was made from.** A TLS 1.3 client
+// answering a HelloRetryRequest sends a second one, which RFC 8446 section 4.1.2 requires to be the
+// first again but for its key share and a few extensions that are neither of these two. One naming
+// another server would be answered by a server chosen for the first name.
+private read_hello(ssl: *c.Ssl, choice: *Choice) -> Result[i32, i32]
+    var server_name: Option[string] = None
+    var list: []const u8 = []
+
+    choice.why = "the client's server name is malformed"
+
+    extension(ssl, c.TLSEXT_TYPE_server_name) match
+        Some(ext) -> server_name = Some(read_server_name(ext)?)
+        None -> ()
+
+    choice.why = "the client's list of application protocols is malformed"
+
+    extension(ssl, c.TLSEXT_TYPE_alpn) match
+        Some(ext) -> list = read_protocols(ext)?
+        None -> ()
+
+    if choice.turn == Turn.Chosen
+        choice.why = "the client's second ClientHello asks for a different server name or protocols"
+
+        if server_name != choice.server_name || list != choice.protocols.view()
+            return Err(c.SSL_AD_ILLEGAL_PARAMETER)
+
+        return Ok(c.SSL_CLIENT_HELLO_SUCCESS)
+    end if
+
+    choice.server_name = server_name
+    choice.protocols.extend(list)
+    choice.turn = Turn.Paused
+
+    Ok(c.SSL_CLIENT_HELLO_RETRY)
+end read_hello
