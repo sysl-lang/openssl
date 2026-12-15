@@ -7,7 +7,7 @@ signatures, digests, HMAC, HKDF and authenticated encryption.
 
 ```
 dependencies {
-  openssl { git = "github.com/sysl-lang/openssl", version = "0.4.1" }
+  openssl { git = "github.com/sysl-lang/openssl", version = "0.5.0" }
 }
 ```
 
