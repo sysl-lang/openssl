@@ -1,0 +1,445 @@
+// Keyed in-place AEAD and header protection, against RFC 9001's sample packets and against the
+// one-shot `aead_seal`.
+//
+// **Every key here is derived, not copied**: the Initial keys from the salt and Appendix A's
+// connection ID through `hkdf_extract` and `hkdf_expand_label`, and the ChaCha20 ones from A.5's
+// secret, so a packet that comes out as the RFC prints it checks the derivation, the packet
+// protection and the header protection together. A.3's server Initial is a whole AES-128-GCM
+// packet; A.5's short-header packet is a whole ChaCha20-Poly1305 one; A.2's client Initial gives a
+// second AES mask. AES-256-GCM has no RFC 9001 sample, so it, like the other two, is checked against
+// the one-shot `aead_seal`, which `aead_tests` checks against the GCM specification's own cases.
+//
+// **Every vector is then shown able to fail**: each byte of the sealed packet, the nonce, the header
+// and the key, and the packet must not open and must leave nothing decrypted behind; each bit of a
+// sample or a key, and the mask must change.
+
+module sh.sysl.openssl
+@tests
+
+import sysl.harness.*
+import sysl.buf.{Buf, buf, buf_filled}
+
+private joined_bytes(a: []const u8, b: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(a)
+    out.extend(b)
+
+    out
+end joined_bytes
+
+// The nonce of RFC 9001 section 5.3: the IV with the packet number, big-endian, XORed into its end.
+private nonce_for(iv: []const u8, pn: u64) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(iv)
+
+    for i in 0..<8
+        out[11 - i] = out[11 - i] ^ u8((pn >> u64(8 * i)) & 0xff)
+
+    out
+end nonce_for
+
+private server_initial_secret() -> Buf[u8] =
+    hkdf_expand_label(Sha256, initial_secret().view(), "server in", "".bytes, 32).unwrap()
+
+private client_initial_secret() -> Buf[u8] =
+    hkdf_expand_label(Sha256, initial_secret().view(), "client in", "".bytes, 32).unwrap()
+
+private quic(secret: []const u8, label: string, length: usize) -> Buf[u8] =
+    hkdf_expand_label(Sha256, secret, label, "".bytes, length).unwrap()
+
+// -- RFC 9001 A.3: the server's Initial, AES-128-GCM ---------------------------------------------------
+
+private a3_header() -> Buf[u8] = unhex("c1000000010008f067a5502a4262b50040750001")
+
+private a3_payload() -> Buf[u8] = unhex(raw"""
+    02000000000600405a020000560303ee fce7f7b37ba1d1632e96677825ddf739
+    88cfc79825df566dc5430b9a045a1200 130100002e00330024001d00209d3c94
+    0d89690b84d08a60993c144eca684d10 81287c834d5311bcf32bb9da1a002b00
+    020304
+    """)
+
+// The protected packet less its 20-byte header: the ciphertext, then the tag.
+private a3_sealed() -> Buf[u8]
+    val packet = unhex(raw"""
+        cf000000010008f067a5502a4262b500 4075c0d95a482cd0991cd25b0aac406a
+        5816b6394100f37a1c69797554780bb3 8cc5a99f5ede4cf73c3ec2493a1839b3
+        dbcba3f6ea46c5b7684df3548e7ddeb9 c3bf9c73cc3f3bded74b562bfb19fb84
+        022f8ef4cdd93795d77d06edbb7aaf2f 58891850abbdca3d20398c276456cbc4
+        2158407dd074ee
+        """)
+    var out: Buf[u8] = buf()
+
+    out.extend(packet.view()[20..<packet.len()])
+
+    out
+end a3_sealed
+
+private a3_key() -> &AeadKey = aead_key(Aes128Gcm, quic(server_initial_secret().view(), "quic key", 16).view()).unwrap()
+
+private a3_nonce() -> Buf[u8] = nonce_for(quic(server_initial_secret().view(), "quic iv", 12).view(), 1)
+
+@test
+rfc_9001_a3_server_initial_seals_in_place_as_printed()
+    val key = a3_key()
+    val payload = a3_payload()
+    var buffer = buf_filled(payload.len() + AEAD_TAG_LEN, u8(0))
+
+    for i in 0..<payload.len()
+        buffer[i] = payload[i]
+
+    key.seal_in_place(a3_nonce().view(), a3_header().view(), buffer.view_mut(), payload.len()).unwrap()
+
+    assert(buffer == a3_sealed(), "the sealed payload is not the RFC's")
+
+    // The sample is taken 4 bytes after the start of the packet number: 2 bytes into the payload.
+    val sample = buffer.view()[2..<18]
+
+    assert(sample == unhex("2cd0991cd25b0aac406a5816b6394100").view(), "the sample is not the RFC's")
+
+    val hp = hp_key(Aes128Gcm, quic(server_initial_secret().view(), "quic hp", 16).view()).unwrap()
+    var mask = buf_filled(HP_MASK_LEN, u8(0))
+
+    hp.mask(sample, mask.view_mut()).unwrap()
+
+    assert(mask == unhex("2ec0d8356a"), "the header-protection mask is not the RFC's")
+end rfc_9001_a3_server_initial_seals_in_place_as_printed
+
+@test
+rfc_9001_a3_server_initial_opens_in_place()
+    val key = a3_key()
+    var buffer = a3_sealed()
+
+    key.open_in_place(a3_nonce().view(), a3_header().view(), buffer.view_mut()).unwrap() match
+        Some(n) ->
+            assert_eq(n, a3_payload().len())
+            assert(buffer.view()[0..<n] == a3_payload().view(), "the packet opened to something else")
+        None -> assert(false, "the RFC's packet did not authenticate")
+end rfc_9001_a3_server_initial_opens_in_place
+
+// -- RFC 9001 A.2: the client's Initial header protection ---------------------------------------------
+
+@test
+rfc_9001_a2_client_initial_mask()
+    val hp = hp_key(Aes128Gcm, quic(client_initial_secret().view(), "quic hp", 16).view()).unwrap()
+    var mask = buf_filled(HP_MASK_LEN, u8(0))
+
+    hp.mask(unhex("d1b1c98dd7689fb8ec11d242b123dc9b").view(), mask.view_mut()).unwrap()
+
+    assert(mask == unhex("437b9aec36"), "the header-protection mask is not the RFC's")
+end rfc_9001_a2_client_initial_mask
+
+// -- RFC 9001 A.5: a short-header packet, ChaCha20-Poly1305 -------------------------------------------
+
+private a5_secret() -> Buf[u8] = unhex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+
+private a5_key() -> &AeadKey = aead_key(ChaCha20Poly1305, quic(a5_secret().view(), "quic key", 32).view()).unwrap()
+
+private a5_nonce() -> Buf[u8] = nonce_for(quic(a5_secret().view(), "quic iv", 12).view(), 654360564)
+
+private a5_hp() -> &HpKey = hp_key(ChaCha20Poly1305, quic(a5_secret().view(), "quic hp", 32).view()).unwrap()
+
+@test
+rfc_9001_a5_chacha20_packet_seals_and_masks_as_printed()
+    assert(a5_nonce() == unhex("e0459b3474bdd0e46d417eb0"), "the nonce is not the RFC's")
+
+    val key = a5_key()
+    var buffer = buf_filled(1 + AEAD_TAG_LEN, u8(0))
+
+    buffer[0] = 1
+
+    key.seal_in_place(a5_nonce().view(), unhex("4200bff4").view(), buffer.view_mut(), 1).unwrap()
+
+    assert(buffer == unhex("655e5cd55c41f69080575d7999c25a5bfb"), "the sealed payload is not the RFC's")
+
+    var mask = buf_filled(HP_MASK_LEN, u8(0))
+
+    // One byte is skipped to reach the sample: the packet number is 3 bytes, the sample starts at 4.
+    a5_hp().mask(buffer.view()[1..<17], mask.view_mut()).unwrap()
+
+    assert(mask == unhex("aefefe7d03"), "the header-protection mask is not the RFC's")
+
+    // And applied as section 5.4.1 says, it makes the RFC's protected header.
+    var header = unhex("4200bff4")
+
+    header[0] = header[0] ^ (mask[0] & 0x1f)
+
+    for i in 0..<3
+        header[1 + i] = header[1 + i] ^ mask[1 + i]
+
+    assert(header == unhex("4cfe4189"), "the protected header is not the RFC's")
+
+    var opened = unhex("655e5cd55c41f69080575d7999c25a5bfb")
+
+    assert(key.open_in_place(a5_nonce().view(), unhex("4200bff4").view(), opened.view_mut()).unwrap() == Some(usize(1)), "the RFC's packet did not open")
+    assert(opened[0] == 1, "the RFC's packet opened to something other than a PING")
+end rfc_9001_a5_chacha20_packet_seals_and_masks_as_printed
+
+// -- in place is the one-shot, for every cipher -------------------------------------------------------
+
+private pattern(n: usize, seed: u8) -> Buf[u8]
+    var out = buf_filled(n, u8(0))
+
+    for i in 0..<n
+        out[i] = u8(i % 251) ^ seed
+
+    out
+end pattern
+
+// Many messages under one key, each with its own nonce, with and without associated data: sealing
+// in place answers what `aead_seal` does, and opening in place gives the plaintext back.
+private agrees_with_one_shot(cipher: Aead)
+    val key_bytes = pattern(aead_key_len(cipher), 0x5c)
+    val key = aead_key(cipher, key_bytes.view()).unwrap()
+    val lengths: [9]usize = [0, 1, 15, 16, 17, 63, 64, 1200, 1500]
+    var pn: u64 = 0
+
+    for length in lengths
+        for with_aad in [false, true]
+            val nonce = nonce_for(pattern(12, 0x33).view(), pn)
+            val aad = if with_aad then pattern(21, 0x77) else buf_filled(0, u8(0))
+            val plaintext = pattern(length, u8(pn))
+            val expected = aead_seal(cipher, key_bytes.view(), nonce.view(), aad.view(), plaintext.view()).unwrap()
+            var buffer = buf_filled(length + AEAD_TAG_LEN, u8(0))
+
+            for i in 0..<length
+                buffer[i] = plaintext[i]
+
+            key.seal_in_place(nonce.view(), aad.view(), buffer.view_mut(), length).unwrap()
+
+            assert(buffer == expected, s"sealing ${length} bytes in place is not aead_seal's answer")
+
+            key.open_in_place(nonce.view(), aad.view(), buffer.view_mut()).unwrap() match
+                Some(n) -> assert(n == length && buffer.view()[0..<n] == plaintext.view(), "opening in place did not give the plaintext back")
+                None -> assert(false, "a message sealed in place did not open in place")
+
+            pn += 1
+        end for
+    end for
+end agrees_with_one_shot
+
+@test
+aes_128_gcm_in_place_is_aead_seal()
+    agrees_with_one_shot(Aes128Gcm)
+
+@test
+aes_256_gcm_in_place_is_aead_seal()
+    agrees_with_one_shot(Aes256Gcm)
+
+@test
+chacha20_poly1305_in_place_is_aead_seal()
+    agrees_with_one_shot(ChaCha20Poly1305)
+
+@test
+seal_in_place_leaves_the_buffer_past_the_tag_alone()
+    val key = a5_key()
+    var buffer = buf_filled(1 + AEAD_TAG_LEN + 8, u8(0xee))
+
+    buffer[0] = 1
+
+    key.seal_in_place(a5_nonce().view(), unhex("4200bff4").view(), buffer.view_mut(), 1).unwrap()
+
+    assert(buffer.view()[0..<17] == unhex("655e5cd55c41f69080575d7999c25a5bfb").view(), "the sealed payload is not the RFC's")
+
+    for i in 17..<25
+        assert(buffer[i] == 0xee, s"byte ${i}, past the tag, was written")
+end seal_in_place_leaves_the_buffer_past_the_tag_alone
+
+@test
+the_cipher_a_key_was_made_for_is_the_one_it_answers()
+    assert(aead_key(Aes256Gcm, pattern(32, 1).view()).unwrap().cipher() == Aes256Gcm, "an AES-256-GCM key answered another cipher")
+    assert(hp_key(ChaCha20Poly1305, pattern(32, 1).view()).unwrap().cipher() == ChaCha20Poly1305, "a ChaCha20 HP key answered another cipher")
+
+// -- every vector can fail ----------------------------------------------------------------------------
+
+// Whether `sealed` opens in place under `key`; when it does not, nothing decrypted may be left.
+private opens_in_place(key: &AeadKey, nonce: []const u8, aad: []const u8, sealed: []const u8) -> bool
+    var buffer: Buf[u8] = buf()
+
+    buffer.extend(sealed)
+
+    key.open_in_place(nonce, aad, buffer.view_mut()).unwrap() match
+        Some(_) -> true
+        None ->
+            for i in 0..<(buffer.len() - AEAD_TAG_LEN)
+                assert(buffer[i] == 0, "a packet that did not authenticate left decrypted bytes behind")
+
+            false
+end opens_in_place
+
+private every_byte_matters(key: &AeadKey, nonce: []const u8, aad: []const u8, sealed: []const u8)
+    assert(opens_in_place(key, nonce, aad, sealed), "the untouched packet did not open")
+
+    for i in 0..<sealed.len
+        assert(!opens_in_place(key, nonce, aad, flipped(sealed, i).view()), s"a packet changed in byte ${i} opened")
+
+    for i in 0..<nonce.len
+        assert(!opens_in_place(key, flipped(nonce, i).view(), aad, sealed), s"a nonce changed in byte ${i} opened it")
+
+    for i in 0..<aad.len
+        assert(!opens_in_place(key, nonce, flipped(aad, i).view(), sealed), s"a header changed in byte ${i} went unseen")
+
+    assert(!opens_in_place(key, nonce, aad[0..<(aad.len - 1)], sealed), "a shortened header went unseen")
+    assert(!opens_in_place(key, nonce, aad, sealed[0..<(sealed.len - 1)]), "a shortened packet opened")
+
+    // **A failure leaves the key as good as it was**: the right packet opens right after.
+    assert(opens_in_place(key, nonce, aad, sealed), "the key no longer opened the untouched packet after a forgery")
+end every_byte_matters
+
+@test
+an_aes_128_gcm_packet_with_anything_changed_does_not_open_in_place()
+    every_byte_matters(a3_key(), a3_nonce().view(), a3_header().view(), a3_sealed().view())
+
+    // Another key: one bit of the derived key, first byte and last.
+    val right = quic(server_initial_secret().view(), "quic key", 16)
+
+    for i in [0, 15]
+        val wrong = aead_key(Aes128Gcm, flipped(right.view(), usize(i)).view()).unwrap()
+
+        assert(!opens_in_place(wrong, a3_nonce().view(), a3_header().view(), a3_sealed().view()), "a wrong key opened it")
+    end for
+
+    // The client's key on the server's packet: the right derivation, the wrong direction.
+    val client = aead_key(Aes128Gcm, quic(client_initial_secret().view(), "quic key", 16).view()).unwrap()
+
+    assert(!opens_in_place(client, a3_nonce().view(), a3_header().view(), a3_sealed().view()), "the client's key opened the server's packet")
+end an_aes_128_gcm_packet_with_anything_changed_does_not_open_in_place
+
+@test
+a_chacha20_packet_with_anything_changed_does_not_open_in_place()
+    val sealed = unhex("655e5cd55c41f69080575d7999c25a5bfb")
+
+    every_byte_matters(a5_key(), a5_nonce().view(), unhex("4200bff4").view(), sealed.view())
+
+    val right = quic(a5_secret().view(), "quic key", 32)
+
+    for i in [0, 31]
+        val wrong = aead_key(ChaCha20Poly1305, flipped(right.view(), usize(i)).view()).unwrap()
+
+        assert(!opens_in_place(wrong, a5_nonce().view(), unhex("4200bff4").view(), sealed.view()), "a wrong key opened it")
+    end for
+end a_chacha20_packet_with_anything_changed_does_not_open_in_place
+
+@test
+an_aes_256_gcm_packet_with_anything_changed_does_not_open_in_place()
+    val key_bytes = pattern(32, 0x5c)
+    val nonce = pattern(12, 0x33)
+    val aad = pattern(20, 0x77)
+    val sealed = aead_seal(Aes256Gcm, key_bytes.view(), nonce.view(), aad.view(), pattern(40, 9).view()).unwrap()
+
+    every_byte_matters(aead_key(Aes256Gcm, key_bytes.view()).unwrap(), nonce.view(), aad.view(), sealed.view())
+
+    val wrong = aead_key(Aes256Gcm, flipped(key_bytes.view(), 31).view()).unwrap()
+
+    assert(!opens_in_place(wrong, nonce.view(), aad.view(), sealed.view()), "a wrong key opened it")
+end an_aes_256_gcm_packet_with_anything_changed_does_not_open_in_place
+
+private mask_of(hp: &HpKey, sample: []const u8) -> Buf[u8]
+    var mask = buf_filled(HP_MASK_LEN, u8(0))
+
+    hp.mask(sample, mask.view_mut()).unwrap()
+
+    mask
+end mask_of
+
+// One bit of the sample, at every byte, and of the key, at its first and last, and the mask changes.
+private every_bit_moves_the_mask(cipher: Aead, key: []const u8, sample: []const u8, expected: string)
+    val hp = hp_key(cipher, key).unwrap()
+
+    assert(mask_of(hp, sample) == unhex(expected), "the untouched sample's mask is not the RFC's")
+
+    for i in 0..<sample.len
+        assert(mask_of(hp, flipped(sample, i).view()) != unhex(expected), s"a sample changed in byte ${i} made the same mask")
+
+    for i in [0, key.len - 1]
+        assert(mask_of(hp_key(cipher, flipped(key, i).view()).unwrap(), sample) != unhex(expected), "another key made the same mask")
+
+    // The same sample again: nothing carried over from the masks before it.
+    assert(mask_of(hp, sample) == unhex(expected), "a mask depended on the masks made before it")
+end every_bit_moves_the_mask
+
+@test
+a_header_protection_mask_with_anything_changed_is_another_mask()
+    every_bit_moves_the_mask(Aes128Gcm, quic(client_initial_secret().view(), "quic hp", 16).view(),
+        unhex("d1b1c98dd7689fb8ec11d242b123dc9b").view(), "437b9aec36")
+    every_bit_moves_the_mask(Aes128Gcm, quic(server_initial_secret().view(), "quic hp", 16).view(),
+        unhex("2cd0991cd25b0aac406a5816b6394100").view(), "2ec0d8356a")
+    every_bit_moves_the_mask(ChaCha20Poly1305, quic(a5_secret().view(), "quic hp", 32).view(),
+        unhex("5e5cd55c41f69080575d7999c25a5bfb").view(), "aefefe7d03")
+end a_header_protection_mask_with_anything_changed_is_another_mask
+
+// AES-256 has no RFC 9001 sample. Its mask is the first five bytes of AES-256 of the sample. GCM
+// encrypts its first plaintext block with AES of the nonce followed by the 32-bit counter 2, so for a
+// sample whose last four bytes are that counter, sealing five zero bytes under the sample's first
+// twelve, one-shot, makes the mask by another road.
+@test
+an_aes_256_header_protection_mask_is_aes_256_of_the_sample()
+    val key = pattern(32, 0x42)
+    val hp = hp_key(Aes256Gcm, key.view()).unwrap()
+
+    // A sample whose counter field is 2 makes GCM's first plaintext block encrypt exactly it.
+    var sample = pattern(16, 0x13)
+
+    sample[12] = 0
+    sample[13] = 0
+    sample[14] = 0
+    sample[15] = 2
+
+    val keystream = aead_seal(Aes256Gcm, key.view(), sample.view()[0..<12], "".bytes, buf_filled(5, u8(0)).view()).unwrap()
+
+    assert(mask_of(hp, sample.view()).view() == keystream.view()[0..<5],"the AES-256 mask is not AES-256 of the sample")
+
+    val other = hp_key(Aes128Gcm, key.view()[0..<16]).unwrap()
+
+    assert(mask_of(other, sample.view()) != mask_of(hp, sample.view()), "AES-128 and AES-256 made the same mask")
+end an_aes_256_header_protection_mask_is_aes_256_of_the_sample
+
+// -- what is refused ----------------------------------------------------------------------------------
+
+@test
+keyed_aead_refuses_wrong_lengths_before_touching_the_buffer()
+    assert(aead_key(Aes128Gcm, pattern(32, 0).view()).is_err(), "a 32-byte AES-128 key was taken")
+    assert(aead_key(Aes256Gcm, pattern(16, 0).view()).is_err(), "a 16-byte AES-256 key was taken")
+    assert(aead_key(ChaCha20Poly1305, pattern(31, 0).view()).is_err(), "a 31-byte ChaCha20 key was taken")
+
+    val key = a5_key()
+    var buffer = pattern(1 + AEAD_TAG_LEN, 3)
+    val before = pattern(1 + AEAD_TAG_LEN, 3)
+
+    assert(key.seal_in_place(pattern(11, 0).view(), "".bytes, buffer.view_mut(), 1).is_err(), "an 11-byte nonce was taken")
+    assert(key.seal_in_place(pattern(13, 0).view(), "".bytes, buffer.view_mut(), 1).is_err(), "a 13-byte nonce was taken")
+    assert(key.seal_in_place(a5_nonce().view(), "".bytes, buffer.view_mut(), 2).is_err(), "a buffer one byte short of its tag was taken")
+    assert(key.seal_in_place(a5_nonce().view(), "".bytes, buffer.view_mut(), 18).is_err(), "a body past the buffer was taken")
+    assert(buffer == before, "a refused seal changed the buffer")
+
+    assert(key.open_in_place(pattern(11, 0).view(), "".bytes, buffer.view_mut()).is_err(), "an 11-byte nonce was taken to open")
+    assert(buffer == before, "a refused open changed the buffer")
+
+    // Fewer bytes than a tag is a packet somebody sent, and does not open.
+    var short = pattern(AEAD_TAG_LEN - 1, 3)
+
+    assert(key.open_in_place(a5_nonce().view(), "".bytes, short.view_mut()).unwrap().is_none(), "a packet shorter than a tag opened")
+
+    // The smallest buffer: no body, only the tag.
+    var empty = buf_filled(AEAD_TAG_LEN, u8(0))
+
+    key.seal_in_place(a5_nonce().view(), "".bytes, empty.view_mut(), 0).unwrap()
+
+    assert(key.open_in_place(a5_nonce().view(), "".bytes, empty.view_mut()).unwrap() == Some(usize(0)), "an empty message did not open")
+end keyed_aead_refuses_wrong_lengths_before_touching_the_buffer
+
+@test
+header_protection_refuses_wrong_lengths()
+    assert(hp_key(Aes128Gcm, pattern(32, 0).view()).is_err(), "a 32-byte AES-128 HP key was taken")
+    assert(hp_key(ChaCha20Poly1305, pattern(16, 0).view()).is_err(), "a 16-byte ChaCha20 HP key was taken")
+
+    val hp = a5_hp()
+    var mask = buf_filled(HP_MASK_LEN, u8(0))
+    var long_mask = buf_filled(HP_MASK_LEN + 1, u8(0))
+
+    assert(hp.mask(pattern(15, 0).view(), mask.view_mut()).is_err(), "a 15-byte sample was taken")
+    assert(hp.mask(pattern(17, 0).view(), mask.view_mut()).is_err(), "a 17-byte sample was taken")
+    assert(hp.mask(pattern(16, 0).view(), mask.view_mut()[0..<4]).is_err(), "a 4-byte mask space was taken")
+    assert(hp.mask(pattern(16, 0).view(), long_mask.view_mut()).is_err(), "a 6-byte mask space was taken")
+end header_protection_refuses_wrong_lengths

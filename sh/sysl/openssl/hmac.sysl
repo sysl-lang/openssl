@@ -13,7 +13,7 @@ module sh.sysl.openssl
 import sh.sysl.openssl.c
 import sysl.slices.{as_ptr, as_mut_ptr}
 import sysl.text.cstring
-import sysl.buf.{Buf, buf_filled}
+import sysl.buf.{Buf, buf, buf_filled}
 
 // -- HMAC ---------------------------------------------------------------------------------------------
 
@@ -207,3 +207,39 @@ hkdf_expand(of: Digest, prk: []const u8, info: []const u8, length: usize) -> Res
 
     hkdf_derive(of, c.EVP_KDF_HKDF_MODE_EXPAND_ONLY, prk, "".bytes, info, length)
 end hkdf_expand
+
+// The `HkdfLabel` structure of RFC 8446 section 7.1, encoded: the length as two bytes, then
+// `"tls13 " + label` and `context`, each preceded by its one-byte length.
+private[openssl] hkdf_label(label: string, context: []const u8, length: usize) -> Result[Buf[u8], Error]
+    if length > 0xffff then return Err(refused(s"HKDF-Expand-Label makes at most 65535 bytes, and ${length} were asked for"))
+
+    // `opaque label<7..255>`, of which "tls13 " is six.
+    if label.len == 0 || label.len > 249 then return Err(refused(s"an HKDF-Expand-Label label is 1 to 249 bytes, and this one is ${label.len}"))
+
+    if context.len > 255 then return Err(refused(s"an HKDF-Expand-Label context is at most 255 bytes, and this one is ${context.len}"))
+
+    var info: Buf[u8] = buf()
+
+    info.push(u8(length >> 8))
+    info.push(u8(length & 0xff))
+    info.push(u8(6 + label.len))
+    info.extend("tls13 ".bytes)
+    info.extend(label.bytes)
+    info.push(u8(context.len))
+    info.extend(context)
+
+    Ok(info)
+end hkdf_label
+
+// HKDF-Expand-Label (RFC 8446 section 7.1): `length` bytes from a TLS 1.3 secret, a label and a
+// context, which is `hkdf_expand` over the encoded `HkdfLabel`. It is how TLS 1.3 and QUIC derive
+// every key, IV and next secret: `hkdf_expand_label(Sha256, secret, "quic key", "".bytes, 16)`.
+//
+// `label` is given without TLS's `"tls13 "` prefix, which is added here, and is 1 to 249 bytes;
+// `context` is at most 255 bytes and is often empty or a transcript hash; `length` is at most 65535
+// and at most 255 digests. `secret` is at least as long as the digest, as `hkdf_expand` requires.
+hkdf_expand_label(of: Digest, secret: []const u8, label: string, context: []const u8, length: usize) -> Result[Buf[u8], Error]
+    val info = hkdf_label(label, context, length)?
+
+    hkdf_expand(of, secret, info.view(), length)
+end hkdf_expand_label

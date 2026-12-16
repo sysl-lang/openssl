@@ -1,0 +1,230 @@
+// HKDF-Expand-Label and random bytes.
+//
+// **HKDF-Expand-Label is checked against the two documents that print its inputs as well as its
+// outputs**: RFC 8448's TLS 1.3 traces, which give the encoded `HkdfLabel` ("info") of each
+// derivation beside the secret it came from and the bytes it made, and RFC 9001 Appendix A.1, which
+// gives the encoded labels QUIC uses and the initial secrets, keys, IVs and header-protection keys
+// derived from them. Each vector is then changed -- the secret, the label, the context, the length
+// -- and the answer must change with it.
+
+module sh.sysl.openssl
+@tests
+
+import sysl.harness.*
+import sysl.buf.{Buf, buf_filled}
+import sysl.text.repeat
+
+private label_is(label: string, context: []const u8, length: usize, encoded: string)
+    assert(hkdf_label(label, context, length).unwrap() == unhex(encoded), s"the HkdfLabel for '${label}' is not the document's")
+
+private expands_to(secret: string, label: string, context: string, length: usize, expected: string)
+    val got = hkdf_expand_label(Sha256, unhex(secret).view(), label, unhex(context).view(), length).unwrap()
+
+    assert(got == unhex(expected), s"HKDF-Expand-Label '${label}' did not make the document's bytes")
+end expands_to
+
+private expanded(secret: []const u8, label: string, context: []const u8, length: usize) -> Buf[u8] =
+    hkdf_expand_label(Sha256, secret, label, context, length).unwrap()
+
+// -- RFC 8448 -----------------------------------------------------------------------------------------
+
+private early_secret() -> string = "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"
+private empty_hash() -> string = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+private handshake_secret() -> string = "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"
+private hello_hash() -> string = "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8"
+private server_hs_traffic() -> string = "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"
+
+@test
+rfc_8448_hkdf_labels_encode_as_the_trace_prints_them()
+    label_is("derived", unhex(empty_hash()).view(), 32, raw"""
+        00200d746c733133206465726976656420e3b0c44298fc1c149afbf4c8996fb924
+        27ae41e4649b934ca495991b7852b855
+        """)
+    label_is("c hs traffic", unhex(hello_hash()).view(), 32, raw"""
+        002012746c7331332063206873207472616666696320860c06edc07858ee8e78f0e7428c58
+        edd6b43f2ca3e6e95f02ed063cf0e1cad8
+        """)
+    label_is("key", "".bytes, 16, "001009746c73313320 6b657900")
+    label_is("iv", "".bytes, 12, "000c08746c73313320697600")
+
+@test
+rfc_8448_derive_secret_for_handshake()
+    expands_to(early_secret(), "derived", empty_hash(), 32,
+        "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba")
+
+@test
+rfc_8448_client_handshake_traffic_secret()
+    expands_to(handshake_secret(), "c hs traffic", hello_hash(), 32,
+        "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+
+@test
+rfc_8448_server_handshake_write_key_and_iv()
+    expands_to(server_hs_traffic(), "key", "", 16, "3fce516009c21727d0f2e4e86ee403bc")
+    expands_to(server_hs_traffic(), "iv", "", 12, "5d313eb2671276ee13000b30")
+
+// -- RFC 9001 Appendix A.1 ----------------------------------------------------------------------------
+
+@test
+rfc_9001_quic_labels_encode_as_the_rfc_prints_them()
+    label_is("client in", "".bytes, 32, "00200f746c73313320636c69656e7420696e00")
+    label_is("server in", "".bytes, 32, "00200f746c7331332073657276657220696e00")
+    label_is("quic key", "".bytes, 16, "00100e746c7331332071756963206b657900")
+    label_is("quic iv", "".bytes, 12, "000c0d746c733133207175696320697600")
+    label_is("quic hp", "".bytes, 16, "00100d746c733133207175696320687000")
+
+// RFC 9001 section 5.2's salt for QUIC version 1, and Appendix A's Destination Connection ID.
+private[openssl] initial_salt() -> string = "38762cf7f55934b34d179ae6a4c80cadccbb7f0a"
+private[openssl] initial_dcid() -> string = "8394c8f03e515708"
+
+// The initial secret of section 5.2, made here from the salt and the connection ID.
+private[openssl] initial_secret() -> Buf[u8] =
+    hkdf_extract(Sha256, unhex(initial_salt()).view(), unhex(initial_dcid()).view()).unwrap()
+
+@test
+rfc_9001_initial_secrets_and_keys_derive_from_the_connection_id()
+    val initial = initial_secret()
+
+    assert(initial == unhex("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "the initial secret is not the RFC's")
+
+    val client = expanded(initial.view(), "client in", "".bytes, 32)
+
+    assert(client == unhex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea"), "the client initial secret is not the RFC's")
+    assert(expanded(client.view(), "quic key", "".bytes, 16) == unhex("1f369613dd76d5467730efcbe3b1a22d"), "the client key is not the RFC's")
+    assert(expanded(client.view(), "quic iv", "".bytes, 12) == unhex("fa044b2f42a3fd3b46fb255c"), "the client IV is not the RFC's")
+    assert(expanded(client.view(), "quic hp", "".bytes, 16) == unhex("9f50449e04a0e810283a1e9933adedd2"), "the client HP key is not the RFC's")
+
+    val server = expanded(initial.view(), "server in", "".bytes, 32)
+
+    assert(server == unhex("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b"), "the server initial secret is not the RFC's")
+    assert(expanded(server.view(), "quic key", "".bytes, 16) == unhex("cf3a5331653c364c88f0f379b6067e37"), "the server key is not the RFC's")
+    assert(expanded(server.view(), "quic iv", "".bytes, 12) == unhex("0ac1493ca1905853b0bba03e"), "the server IV is not the RFC's")
+    assert(expanded(server.view(), "quic hp", "".bytes, 16) == unhex("c206b8d9b9f0f37644430b490eeaa314"), "the server HP key is not the RFC's")
+end rfc_9001_initial_secrets_and_keys_derive_from_the_connection_id
+
+@test
+rfc_9001_chacha20_secret_makes_its_key_iv_hp_and_next_secret()
+    val secret = unhex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+
+    assert(expanded(secret.view(), "quic key", "".bytes, 32) == unhex("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8"), "the key is not the RFC's")
+    assert(expanded(secret.view(), "quic iv", "".bytes, 12) == unhex("e0459b3474bdd0e44a41c144"), "the IV is not the RFC's")
+    assert(expanded(secret.view(), "quic hp", "".bytes, 32) == unhex("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4"), "the HP key is not the RFC's")
+    assert(expanded(secret.view(), "quic ku", "".bytes, 32) == unhex("1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9"), "the next secret is not the RFC's")
+end rfc_9001_chacha20_secret_makes_its_key_iv_hp_and_next_secret
+
+// -- every vector can fail ----------------------------------------------------------------------------
+
+@test
+an_hkdf_expand_label_with_anything_changed_makes_other_bytes()
+    val secret = unhex(handshake_secret())
+    val hash = unhex(hello_hash())
+    val right = expanded(secret.view(), "c hs traffic", hash.view(), 32)
+
+    assert(right == unhex("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"), "the untouched vector is not the trace's")
+
+    assert(expanded(flipped(secret.view(), 0).view(), "c hs traffic", hash.view(), 32) != right, "a changed secret made the same bytes")
+    assert(expanded(flipped(secret.view(), 31).view(), "c hs traffic", hash.view(), 32) != right, "a secret changed in its last byte made the same bytes")
+    assert(expanded(secret.view(), "s hs traffic", hash.view(), 32) != right, "another label made the same bytes")
+    assert(expanded(secret.view(), "c hs traffi", hash.view(), 32) != right, "a shortened label made the same bytes")
+    assert(expanded(secret.view(), "c hs traffic", flipped(hash.view(), 0).view(), 32) != right, "a changed context made the same bytes")
+    assert(expanded(secret.view(), "c hs traffic", flipped(hash.view(), 31).view(), 32) != right, "a context changed in its last byte made the same bytes")
+    assert(expanded(secret.view(), "c hs traffic", "".bytes, 32) != right, "a dropped context made the same bytes")
+
+    // **The length is inside the label**, so a shorter answer is not a prefix of the longer one.
+    val shorter = expanded(secret.view(), "c hs traffic", hash.view(), 16)
+
+    assert(shorter.len() == 16, "sixteen bytes were asked for")
+    assert(shorter.view() != right.view()[0..<16], "a different length made a prefix of the same bytes")
+
+    // It is plain HKDF-Expand over the trace's own `HkdfLabel` bytes.
+    val info = unhex(raw"""
+        002012746c7331332063206873207472616666696320860c06edc07858ee8e78f0e7428c58
+        edd6b43f2ca3e6e95f02ed063cf0e1cad8
+        """)
+
+    assert(hkdf_expand(Sha256, secret.view(), info.view(), 32).unwrap() == right, "it is not HKDF-Expand over its label")
+end an_hkdf_expand_label_with_anything_changed_makes_other_bytes
+
+@test
+hkdf_expand_label_over_sha_384_is_hkdf_expand_over_its_label()
+    val secret = buf_filled(48, u8(7))
+    val made = hkdf_expand_label(Sha384, secret.view(), "quic key", "".bytes, 32).unwrap()
+    val by_hand = hkdf_expand(Sha384, secret.view(), unhex("00200e746c7331332071756963206b657900").view(), 32).unwrap()
+
+    assert(made == by_hand, "SHA-384 HKDF-Expand-Label is not HKDF-Expand of its HkdfLabel")
+    assert(made != hkdf_expand_label(Sha256, secret.view(), "quic key", "".bytes, 32).unwrap(), "the digest made no difference")
+end hkdf_expand_label_over_sha_384_is_hkdf_expand_over_its_label
+
+@test
+hkdf_expand_label_refuses_what_hkdf_label_cannot_hold()
+    val secret = unhex(handshake_secret())
+    val label_250 = repeat("a", 250)
+    val label_249 = repeat("a", 249)
+
+    assert(hkdf_expand_label(Sha256, secret.view(), "", "".bytes, 32).is_err(), "an empty label was taken")
+    assert(hkdf_expand_label(Sha256, secret.view(), label_250, "".bytes, 32).is_err(), "a 250-byte label was taken")
+    assert(hkdf_expand_label(Sha256, secret.view(), label_249, "".bytes, 32).is_ok(), "a 249-byte label was refused")
+    assert(hkdf_label(label_249, "".bytes, 32).unwrap()[2] == 255, "a 249-byte label is 255 bytes with the prefix")
+
+    val context = buf_filled(256, u8(1))
+
+    assert(hkdf_expand_label(Sha256, secret.view(), "key", context.view(), 32).is_err(), "a 256-byte context was taken")
+    assert(hkdf_expand_label(Sha256, secret.view(), "key", context.view()[0..<255], 32).is_ok(), "a 255-byte context was refused")
+
+    assert(hkdf_expand_label(Sha256, secret.view(), "key", "".bytes, 65536).is_err(), "a length past two bytes was taken")
+    assert(hkdf_expand_label(Sha256, secret.view(), "key", "".bytes, 0).is_err(), "a length of nothing was taken")
+
+    // What `hkdf_expand` refuses is refused here too: a secret shorter than the digest.
+    assert(hkdf_expand_label(Sha256, secret.view()[0..<31], "key", "".bytes, 16).is_err(), "a short secret was taken")
+end hkdf_expand_label_refuses_what_hkdf_label_cannot_hold
+
+// -- random bytes -------------------------------------------------------------------------------------
+
+private all_zero(bytes: []const u8) -> bool
+    for b in bytes
+        if b != 0 then return false
+
+    true
+end all_zero
+
+@test
+random_bytes_fill_the_buffer_and_differ_each_time()
+    var a = buf_filled(32, u8(0))
+    var b = buf_filled(32, u8(0))
+
+    random_bytes(a.view_mut()).unwrap()
+    random_bytes(b.view_mut()).unwrap()
+
+    // 2^-256 apiece: a failure here is the generator, not luck.
+    assert(!all_zero(a.view()), "32 random bytes were all zero")
+    assert(a != b, "two draws of 32 random bytes were the same")
+
+    // Every position is written: over 64 draws, no byte stays at the value it started with.
+    var touched = buf_filled(32, false)
+
+    for draw in 0..<64
+        var fresh = buf_filled(32, u8(0xa5))
+
+        random_bytes(fresh.view_mut()).unwrap()
+
+        for i in 0..<32
+            if fresh[i] != 0xa5 then touched[i] = true
+    end for
+
+    for i in 0..<32
+        assert(touched[i], s"byte ${i} was never written")
+end random_bytes_fill_the_buffer_and_differ_each_time
+
+@test
+random_bytes_fill_only_the_slice_given()
+    var whole = buf_filled(48, u8(0))
+
+    random_bytes(whole.view_mut()[16..<32]).unwrap()
+
+    assert(all_zero(whole.view()[0..<16]), "bytes before the slice were written")
+    assert(all_zero(whole.view()[32..<48]), "bytes after the slice were written")
+    assert(!all_zero(whole.view()[16..<32]), "the slice was not written")
+
+    var nothing = buf_filled(0, u8(0))
+
+    assert(random_bytes(nothing.view_mut()).is_ok(), "an empty buffer was refused")
+end random_bytes_fill_only_the_slice_given
