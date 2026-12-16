@@ -518,7 +518,7 @@ sudo pacman -S openssl          # Arch
 
 ## Testing
 
-`sysl test .` — 290 tests, **none of which needs a network.**
+`sysl test .` — 313 tests, **none of which needs a network.**
 
 **The primitives are checked against the documents that define them, not against the `openssl`
 command** — two views of one library agree with each other's mistakes.
