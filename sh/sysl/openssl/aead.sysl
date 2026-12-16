@@ -33,7 +33,7 @@ aead_key_len(cipher: Aead) -> usize = cipher match
     Aes256Gcm -> 32
     ChaCha20Poly1305 -> 32
 
-private cipher_of(cipher: Aead) -> *c.EvpCipher = cipher match
+private[openssl] cipher_of(cipher: Aead) -> *c.EvpCipher = cipher match
     Aes128Gcm -> c.aes_128_gcm()
     Aes256Gcm -> c.aes_256_gcm()
     ChaCha20Poly1305 -> c.chacha20_poly1305()

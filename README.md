@@ -442,6 +442,15 @@ what the RFC requires of one.
 
 `wipe(bytes)` overwrites a buffer with zeros in a way the optimiser may not remove.
 
+**TLS 1.3's HKDF-Expand-Label** (RFC 8446 section 7.1) is how TLS 1.3 and QUIC derive every key,
+IV and next secret. The label is given without the `"tls13 "` prefix, which is added for you:
+
+```sysl
+val key = hkdf_expand_label(Sha256, secret, "quic key", "".bytes, 16)?
+```
+
+`random_bytes(out)` fills a buffer from OpenSSL's CSPRNG, which the operating system seeds.
+
 ## Authenticated encryption
 
 AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, each with a 12-byte nonce and a 16-byte tag.
@@ -467,6 +476,36 @@ and one nonce give away the XOR of their plaintexts and, for GCM, the key that a
 
 `aad` is authenticated and not carried: whoever opens the message supplies the same bytes.
 
+### A key set up once, sealing in place
+
+For a protocol that protects packet after packet under one key, such as QUIC or TLS records, an
+`AeadKey` computes the key schedule once. Each message then sets only its nonce, and the bytes are
+encrypted or decrypted where they lie. **Nothing on the way allocates.** The bytes are exactly those
+of `aead_seal`.
+
+```sysl
+val key = aead_key(Aes128Gcm, key_bytes)?
+
+// buf[0..<n] is the plaintext; the 16-byte tag is written at buf[n..<n + 16]
+key.seal_in_place(nonce, header, buf, n)?
+
+key.open_in_place(nonce, header, packet)? match
+    Some(n) -> ...                       // packet[0..<n] is the plaintext
+    None -> ...                          // it did not authenticate, and what it decrypted to is wiped
+```
+
+### QUIC header protection
+
+`hp_key(cipher, key)` takes the packet cipher of the suite. For AES-GCM it uses AES of the same key
+length in ECB mode over the sample, and for ChaCha20-Poly1305 it uses the bare ChaCha20 stream
+cipher with the sample as counter and nonce (RFC 9001 section 5.4). `mask` writes the five-byte
+mask a 16-byte sample makes:
+
+```sysl
+val hp = hp_key(Aes128Gcm, hp_bytes)?
+hp.mask(packet[pn_offset + 4..<pn_offset + 20], mask)?     // mask: 5 bytes
+```
+
 ## Requirements
 
 OpenSSL and its headers, found by pkg-config:
@@ -479,7 +518,7 @@ sudo pacman -S openssl          # Arch
 
 ## Testing
 
-`sysl test .` — 285 tests, **none of which needs a network.**
+`sysl test .` — 290 tests, **none of which needs a network.**
 
 **The primitives are checked against the documents that define them, not against the `openssl`
 command** — two views of one library agree with each other's mistakes.
@@ -491,6 +530,9 @@ command** — two views of one library agree with each other's mistakes.
 | HKDF | RFC 5869's seven cases, with the pseudorandom key checked as well as the output; over SHA-224/384/512, the RFC's definition computed from `hmac` |
 | AES-GCM | the GCM specification's test cases 1–4 (128-bit) and 13–16 (256-bit) |
 | ChaCha20-Poly1305 | RFC 8439 section 2.8.2 |
+| HKDF-Expand-Label | RFC 8448's TLS 1.3 traces, the encoded `HkdfLabel` as well as the output; RFC 9001 A.1's labels and its initial secrets, keys, IVs and HP keys, derived from the connection ID |
+| in-place AEAD | RFC 9001 A.3's whole AES-128-GCM server Initial and A.5's ChaCha20-Poly1305 short-header packet, sealed and opened with derived keys; all three ciphers equal to the one-shot `aead_seal` over many lengths under one key |
+| header protection | RFC 9001 A.2, A.3 and A.5's masks, from derived HP keys; AES-256 against GCM's own keystream |
 | Ed25519 | RFC 8032 section 7.1, tests 1, 2, 3 and SHA(abc): signing reproduces each signature byte for byte |
 | ECDSA | RFC 6979 A.2.5 and A.2.6: the RFC's P-256 and P-384 signatures verify, its private scalars derive its public points, and signatures made with its private keys verify under its public ones |
 | RSA | RFC 7515 A.2: the RFC's RS256 signature verifies and signing reproduces it; PSS by sign-then-verify |
@@ -502,7 +544,10 @@ RSA or Ed25519 signature — and the test asserts the answer changes. The bindin
 on purpose, one argument at a time (the associated data left out of sealing, and of opening; the salt
 or the info dropped from HKDF; the key's length ignored by HMAC; a digest wired to another's name;
 the tag check skipped; PSS padding left off; the curve check loosened; the trailing-bytes check
-removed), and each break turned a test red.
+removed; the associated data, the nonce, the tag check and the wipe of a forgery each dropped from
+the in-place AEAD; another cipher or a dropped sample in header protection; HKDF-Expand-Label's
+prefix, context or length order changed; one random byte written instead of all), and each break
+turned a test red.
 
 The sharing tests run one `Client` and one `Server` through eight threads handshaking at once, a
 context whose every name is gone before its streams' handshake, and the seal at both ends, including
@@ -563,7 +608,8 @@ Among the primitives, deliberately:
   mistake an AEAD exists to prevent; a message too large for memory wants a chunked construction
   with its own framing, which is a design of its own.
 - **Nonces and tags of other lengths**, AES-192-GCM, AES-CCM, AES-GCM-SIV and XChaCha20-Poly1305
-  (which OpenSSL does not have).
+  (which OpenSSL does not have). That includes QUIC's AES-128-CCM suite, which OpenSSL does not
+  offer to QUIC by default, so `AeadKey` and `HpKey` have no CCM.
 - **Deterministic ECDSA** (RFC 6979). OpenSSL signs with a random nonce; its deterministic mode
   arrived in 3.2 and is not in every OpenSSL 3 a distribution ships.
 - **Ed448, X25519 and ECDH, RSA encryption, DSA**, and SHA-3, SHA-512/256, MD5 and BLAKE2.

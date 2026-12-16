@@ -1,0 +1,31 @@
+// Random bytes from OpenSSL's CSPRNG, which the operating system seeds: fit for keys, nonces,
+// connection IDs and tokens.
+
+module sh.sysl.openssl
+
+import sh.sysl.openssl.c
+import sysl.slices.as_mut_ptr
+
+// **OpenSSL takes a length as an `int`**, so a longer buffer is filled a piece at a time.
+private const PIECE: usize = 0x7fffffff
+
+// Fill `out` with random bytes. An empty `out` is filled at once.
+//
+// `Err` is OpenSSL's generator failing, which it does when it cannot be seeded; `out` is then not
+// to be used.
+random_bytes(out: []u8) -> Result[unit, Error]
+    var at: usize = 0
+
+    while at < out.len
+        val n = if out.len - at > PIECE then PIECE else out.len - at
+
+        c.err_clear_error()
+
+        if c.rand_bytes(as_mut_ptr(out[at..<(at + n)]), i32(n)) != 1
+            return Err(fail(c.SSL_ERROR_SSL, "no random bytes could be had"))
+
+        at += n
+    end while
+
+    Ok(())
+end random_bytes

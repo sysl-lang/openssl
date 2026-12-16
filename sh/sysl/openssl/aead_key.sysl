@@ -1,0 +1,163 @@
+// Authenticated encryption under a key set up once, sealing and opening in place on the caller's
+// buffer: what a protocol protecting every packet under one key needs, such as QUIC (RFC 9001
+// section 5.3) or TLS records.
+//
+// **The key schedule is computed once, when the key is made.** Each message then re-initialises the
+// same OpenSSL context with only its nonce, and the bytes are encrypted or decrypted where they lie.
+// Nothing on the way allocates, so a sender sealing a million packets makes no garbage; only a
+// refusal or a failure of OpenSSL's builds an `Error`.
+//
+// The ciphers, nonce and tag lengths, and what a message that does not authenticate yields, are
+// those of `aead_seal` and `aead_open`, and the bytes are the same: sealing in place answers exactly
+// what `aead_seal` does.
+
+module sh.sysl.openssl
+
+import sh.sysl.openssl.c
+import sysl.slices.{as_ptr, as_mut_ptr}
+
+// **OpenSSL takes these lengths as an `int`**, so a piece past two gigabytes is refused here rather
+// than wrapped there.
+private const LONGEST: usize = 0x7fffffff
+
+private nonce_checked(nonce: []const u8, aad: []const u8, body: usize) -> Result[unit, Error]
+    if nonce.len != AEAD_NONCE_LEN then return Err(refused(s"the nonce is 12 bytes, and this one is ${nonce.len}"))
+
+    if aad.len > LONGEST || body > LONGEST then return Err(refused("a message past 2 GiB is not sealed or opened in one piece"))
+
+    Ok(())
+end nonce_checked
+
+// A key for one authenticated cipher, ready to seal and open message after message.
+//
+// **The context holds the expanded key**, and dropping the key frees it, which wipes that.
+struct AeadKey
+    private ctx: *c.EvpCipherCtx
+    private of: Aead
+
+    // The cipher this key is for.
+    cipher(self) -> Aead = self.of
+
+    // Seal `buf[0..<body]` where it lies under `nonce`, authenticating it and `aad`: the plaintext
+    // becomes the ciphertext, of the same length, and the 16-byte tag is written at
+    // `buf[body..<body + 16]`. Bytes of `buf` after the tag are not touched.
+    //
+    // `buf` is at least `body + AEAD_TAG_LEN` long; a shorter one, or a nonce that is not 12 bytes,
+    // is refused before a byte is changed.
+    seal_in_place(&self, nonce: []const u8, aad: []const u8, buf: []u8, body: usize) -> Result[unit, Error]
+        nonce_checked(nonce, aad, body)?
+
+        if body > buf.len || buf.len - body < AEAD_TAG_LEN
+            return Err(refused(s"sealing ${body} bytes needs a buffer of ${body + AEAD_TAG_LEN}, and this one is ${buf.len}"))
+
+        // So a failure is described by its own entries; this allocates nothing after a thread's first.
+        c.err_clear_error()
+
+        val ctx = self.ctx
+        var n: i32 = 0
+        var ok = c.encrypt_init(ctx, null, null, as_ptr(nonce), null)
+
+        if ok == 1 && aad.len > 0 then ok = c.encrypt_update(ctx, null, &n, as_ptr(aad), i32(aad.len))
+
+        if ok == 1 && body > 0
+            val at = as_mut_ptr(buf)
+
+            ok = c.encrypt_update(ctx, at, &n, at, i32(body))
+
+            if ok == 1 && usize(n) != body then ok = 0
+        end if
+
+        // A stream mode writes nothing at the end; the call is what computes the tag.
+        var tail: [16]u8
+
+        if ok == 1 then ok = c.encrypt_final(ctx, &tail[0], &n)
+
+        if ok == 1 && n != 0 then ok = 0
+
+        if ok == 1
+            ok = c.cipher_ctx_ctrl(ctx, c.EVP_CTRL_AEAD_GET_TAG, i32(AEAD_TAG_LEN), as_mut_ptr(buf[body..<(body + AEAD_TAG_LEN)]))
+
+        if ok != 1 then return Err(fail(c.SSL_ERROR_SSL, "the message could not be sealed"))
+
+        Ok(())
+    end seal_in_place
+
+    // Open `buf` where it lies under `nonce` -- a ciphertext followed by its 16-byte tag, as
+    // `seal_in_place` leaves them -- if it and `aad` authenticate. **`Some(n)` says the plaintext is
+    // `buf[0..<n]`**, where the ciphertext was; the tag's bytes after it are left as they were.
+    //
+    // `Ok(None)` is a message that does not authenticate, or one shorter than a tag, and **the bytes
+    // it decrypted to are wiped**, so nothing unauthenticated is left in `buf`. `Err` is a nonce that
+    // is not 12 bytes, or OpenSSL failing.
+    open_in_place(&self, nonce: []const u8, aad: []const u8, buf: []u8) -> Result[Option[usize], Error]
+        nonce_checked(nonce, aad, buf.len)?
+
+        if buf.len < AEAD_TAG_LEN then return Ok(None)
+
+        c.err_clear_error()
+
+        val body = buf.len - AEAD_TAG_LEN
+        val ctx = self.ctx
+        var n: i32 = 0
+        var ok = c.decrypt_init(ctx, null, null, as_ptr(nonce), null)
+
+        if ok == 1 && aad.len > 0 then ok = c.decrypt_update(ctx, null, &n, as_ptr(aad), i32(aad.len))
+
+        if ok == 1 && body > 0
+            val at = as_mut_ptr(buf)
+
+            ok = c.decrypt_update(ctx, at, &n, at, i32(body))
+
+            if ok == 1 && usize(n) != body then ok = 0
+        end if
+
+        if ok == 1 then ok = c.cipher_ctx_ctrl(ctx, c.EVP_CTRL_AEAD_SET_TAG, i32(AEAD_TAG_LEN), as_mut_ptr(buf[body..<buf.len]))
+
+        if ok != 1
+            val why = fail(c.SSL_ERROR_SSL, "the message could not be decrypted")
+
+            wipe(buf[0..<body])
+
+            return Err(why)
+        end if
+
+        // **This is the check.** Everything before it has decrypted bytes nobody has vouched for.
+        var tail: [16]u8
+
+        if c.decrypt_final(ctx, &tail[0], &n) <= 0 || n != 0
+            // A failed tag leaves an entry on OpenSSL's queue that describes no failure of the caller's.
+            c.err_clear_error()
+            wipe(buf[0..<body])
+
+            return Ok(None)
+        end if
+
+        Ok(Some(body))
+    end open_in_place
+end AeadKey
+
+impl Drop for AeadKey
+    drop(self) = c.cipher_ctx_free(self.ctx)
+
+// A key for `cipher`, set up once: 16 bytes for AES-128-GCM, 32 for the other two.
+aead_key(cipher: Aead, key: []const u8) -> Result[&AeadKey, Error]
+    if key.len != aead_key_len(cipher)
+        return Err(refused(s"this cipher's key is ${aead_key_len(cipher)} bytes, and this one is ${key.len}"))
+
+    c.err_clear_error()
+
+    val ctx = c.cipher_ctx_new()
+
+    if ctx == null then return Err(fail(c.SSL_ERROR_SSL, "could not make a cipher context"))
+
+    // The key now and no nonce: each message supplies its own.
+    if c.encrypt_init(ctx, cipher_of(cipher), as_ptr(key), null, null) != 1
+        val why = fail(c.SSL_ERROR_SSL, "the key could not be set up")
+
+        c.cipher_ctx_free(ctx)
+
+        return Err(why)
+    end if
+
+    Ok(AeadKey(ctx, cipher))
+end aead_key

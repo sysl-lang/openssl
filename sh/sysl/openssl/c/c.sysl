@@ -482,6 +482,21 @@ extern "EVP_DecryptUpdate" decrypt_update(ctx: *EvpCipherCtx, out: *u8, outl: *i
 // authenticate, and what the updates wrote before it is not to be believed.
 extern "EVP_DecryptFinal_ex" decrypt_final(ctx: *EvpCipherCtx, out: *u8, outl: *i32) -> i32
 
+// ## Header protection
+//
+// AES over one block in ECB mode, and the bare ChaCha20 stream cipher, **whose 16-byte IV is the
+// 32-bit block counter, little-endian, then the 96-bit nonce** -- the order QUIC's sample is in.
+extern "EVP_aes_128_ecb" aes_128_ecb() -> *EvpCipher
+extern "EVP_aes_256_ecb" aes_256_ecb() -> *EvpCipher
+extern "EVP_chacha20" chacha20() -> *EvpCipher
+extern "EVP_CIPHER_CTX_set_padding" cipher_ctx_set_padding(ctx: *EvpCipherCtx, pad: i32) -> i32
+
+// ## Randomness
+//
+// OpenSSL's CSPRNG, seeded from the operating system.
+@needs(os)
+extern "RAND_bytes" rand_bytes(buf: *u8, num: i32) -> i32
+
 // ## Memory
 //
 // A wipe the optimiser may not remove, and a comparison whose time does not depend on where two

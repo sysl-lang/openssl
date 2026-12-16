@@ -1,0 +1,104 @@
+// QUIC header protection (RFC 9001 section 5.4): the five-byte mask a 16-byte sample of a protected
+// packet makes under the header-protection key.
+//
+// **The cipher is named by the packet cipher it goes with.** An AES-GCM suite protects headers with
+// AES of the same key length over the one sample block, in ECB mode (section 5.4.3), and
+// ChaCha20-Poly1305 with the bare ChaCha20 stream cipher, the sample's first four bytes as the block
+// counter and the other twelve as the nonce, over five zero bytes (section 5.4.4).
+//
+// Like `AeadKey`, the key schedule is computed once and a mask allocates nothing.
+
+module sh.sysl.openssl
+
+import sh.sysl.openssl.c
+import sysl.slices.{as_ptr, as_mut_ptr}
+
+// What a mask is made from, and how much of it there is, in bytes.
+const HP_SAMPLE_LEN: usize = 16
+const HP_MASK_LEN: usize = 5
+
+// A header-protection key, ready to make mask after mask.
+//
+// **The context holds the expanded key**, and dropping the key frees it, which wipes that.
+struct HpKey
+    private ctx: *c.EvpCipherCtx
+    private of: Aead
+
+    // The packet cipher this key protects the headers of.
+    cipher(self) -> Aead = self.of
+
+    // Write into `out` the mask `sample` makes: exactly 16 bytes in, exactly 5 out.
+    mask(&self, sample: []const u8, out: []u8) -> Result[unit, Error]
+        if sample.len != HP_SAMPLE_LEN then return Err(refused(s"a header-protection sample is 16 bytes, and this one is ${sample.len}"))
+
+        if out.len != HP_MASK_LEN then return Err(refused(s"a header-protection mask is 5 bytes, and this space is ${out.len}"))
+
+        c.err_clear_error()
+
+        val ctx = self.ctx
+        var block: [16]u8
+        var n: i32 = 0
+        var ok: i32 = 1
+
+        self.of match
+            ChaCha20Poly1305 ->
+                // The sample is the IV: the counter, then the nonce. The mask is the keystream.
+                var zeros: [5]u8 = [0; 5]
+
+                ok = c.encrypt_init(ctx, null, null, as_ptr(sample), null)
+
+                if ok == 1 then ok = c.encrypt_update(ctx, &block[0], &n, &zeros[0], i32(HP_MASK_LEN))
+
+                if ok == 1 && usize(n) != HP_MASK_LEN then ok = 0
+            _ ->
+                // ECB keeps nothing between blocks, so the context needs no re-initialising.
+                ok = c.encrypt_update(ctx, &block[0], &n, as_ptr(sample), i32(HP_SAMPLE_LEN))
+
+                if ok == 1 && usize(n) != HP_SAMPLE_LEN then ok = 0
+
+        if ok != 1 then return Err(fail(c.SSL_ERROR_SSL, "the header-protection mask could not be made"))
+
+        for i in 0..<HP_MASK_LEN
+            out[i] = block[i]
+
+        wipe(block[0..<16])
+
+        Ok(())
+    end mask
+end HpKey
+
+impl Drop for HpKey
+    drop(self) = c.cipher_ctx_free(self.ctx)
+
+private hp_cipher_of(cipher: Aead) -> *c.EvpCipher = cipher match
+    Aes128Gcm -> c.aes_128_ecb()
+    Aes256Gcm -> c.aes_256_ecb()
+    ChaCha20Poly1305 -> c.chacha20()
+
+// A header-protection key for the suite whose packet cipher is `cipher`, set up once: 16 bytes for
+// AES-128-GCM, 32 for the other two, which are the packet keys' lengths as well.
+hp_key(cipher: Aead, key: []const u8) -> Result[&HpKey, Error]
+    if key.len != aead_key_len(cipher)
+        return Err(refused(s"this cipher's header-protection key is ${aead_key_len(cipher)} bytes, and this one is ${key.len}"))
+
+    c.err_clear_error()
+
+    val ctx = c.cipher_ctx_new()
+
+    if ctx == null then return Err(fail(c.SSL_ERROR_SSL, "could not make a cipher context"))
+
+    var ok = c.encrypt_init(ctx, hp_cipher_of(cipher), as_ptr(key), null, null)
+
+    // One whole block in, one out: no padding, and nothing ever finalised.
+    if ok == 1 then ok = c.cipher_ctx_set_padding(ctx, 0)
+
+    if ok != 1
+        val why = fail(c.SSL_ERROR_SSL, "the header-protection key could not be set up")
+
+        c.cipher_ctx_free(ctx)
+
+        return Err(why)
+    end if
+
+    Ok(HpKey(ctx, cipher))
+end hp_key
