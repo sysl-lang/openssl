@@ -250,6 +250,46 @@ extern "SSL_get_ex_data" ssl_get_ex_data(ssl: *Ssl, idx: i32) -> *u8
 extern "SSL_CTX_get0_certificate" ctx_get0_certificate(ctx: *SslCtx) -> *X509
 extern "X509_digest" x509_digest(x: *X509, ty: *EvpMd, md: *u8, len: *u32) -> i32
 
+// ## The peer's certificates
+//
+// **Nothing read here is the caller's to free.** `SSL_get0_peer_certificate` takes no reference (the
+// `get1` form would, and would owe an `X509_free`), and the chain belongs to the session: both stay
+// good while the session does and are freed with it.
+//
+// **The two sides answer different chains.** A client's holds the server's leaf first; a server's
+// leaves the client's leaf out, so it is read on its own. A session resumed from a ticket may have
+// the leaf and no chain at all.
+extern "SSL_get0_peer_certificate" ssl_get0_peer_certificate(ssl: *Ssl) -> *X509
+
+// A `STACK_OF(X509)`, read through OpenSSL's untyped stack calls: `sk_X509_num` and `sk_X509_value`
+// are inline functions over these two, and have no symbols of their own.
+opaque struct X509Stack
+
+extern "SSL_get_peer_cert_chain" ssl_get_peer_cert_chain(ssl: *Ssl) -> *X509Stack
+extern "OPENSSL_sk_num" sk_num(stack: *X509Stack) -> i32
+extern "OPENSSL_sk_value" sk_value(stack: *X509Stack, i: i32) -> *u8
+
+// The DER encoding of a certificate. **Given a null `out` it only answers the length**; given the
+// address of a pointer into storage that long, it writes there and moves the pointer past what it
+// wrote. That two-call form allocates nothing, so there is no OpenSSL buffer to free.
+extern "i2d_X509" i2d_x509(x: *X509, out: **u8) -> i32
+
+// Zero when the two are the same certificate.
+extern "X509_cmp" x509_cmp(a: *X509, b: *X509) -> i32
+
+// ## Asking a client for a certificate
+//
+// The verify mode a server context has is whether it asks (`SSL_VERIFY_PEER`) and whether a client
+// that sends nothing is refused (`SSL_VERIFY_FAIL_IF_NO_PEER_CERT` beside it). A session copies its
+// context's mode when it is made, and `SSL_set_SSL_CTX` does not move it, so a server chosen for a
+// paused session has its mode given to that session by hand.
+extern "SSL_CTX_get_verify_mode" ctx_get_verify_mode(ctx: *SslCtx) -> i32
+extern "SSL_set_verify" ssl_set_verify(ssl: *Ssl, mode: i32, callback: *u8)
+
+// Name an authority in the server's certificate request, so a client holding several certificates
+// can pick one it issued. **Copies the subject name**: the certificate stays the caller's to free.
+extern "SSL_CTX_add_client_CA" ctx_add_client_ca(ctx: *SslCtx, x: *X509) -> i32
+
 // ## Resuming a session
 //
 // A session is what a finished handshake leaves behind that a later one can start from. **It is
@@ -462,6 +502,7 @@ c const
     SSL_ERROR_SYSCALL: i32 = "SSL_ERROR_SYSCALL"
     SSL_ERROR_WANT_CLIENT_HELLO_CB: i32 = "SSL_ERROR_WANT_CLIENT_HELLO_CB"
     SSL_VERIFY_PEER: i32 = "SSL_VERIFY_PEER"
+    SSL_VERIFY_FAIL_IF_NO_PEER_CERT: i32 = "SSL_VERIFY_FAIL_IF_NO_PEER_CERT"
     SSL_CTRL_SET_TLSEXT_HOSTNAME: i32 = "SSL_CTRL_SET_TLSEXT_HOSTNAME"
     SSL_CTRL_SET_MIN_PROTO_VERSION: i32 = "SSL_CTRL_SET_MIN_PROTO_VERSION"
     TLSEXT_NAMETYPE_host_name: i32 = "TLSEXT_NAMETYPE_host_name"

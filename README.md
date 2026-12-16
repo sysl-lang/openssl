@@ -190,6 +190,39 @@ connection. RFC 9266 `tls-exporter` is label `EXPORTER-Channel-Binding`, no cont
 after the handshake has finished. `None` and an empty context are different under TLS 1.2 and the
 same under TLS 1.3.
 
+### The peer's certificates, and client certificates
+
+`Stream.peer_certificates()` answers the certificates the peer presented, each in DER: **the leaf
+first, then the rest of its chain in the order the peer sent it, at both ends** (OpenSSL's own chain
+holds the leaf at a client and leaves it out at a server; this answers the same shape at both). A
+client reads the server's; a server reads the client's, if it asked for one. It is an `Error` until
+the handshake has finished, so nothing unchecked is handed out, and empty only when the peer
+presented nothing.
+
+```sysl
+val sv = server(certificate_pem, key_pem)?
+sv.request_client_certificates(client_ca_pem, true)?
+
+val cl = client()?
+cl.present(client_certificate_pem, client_key_pem)?
+```
+
+`request_client_certificates(trust, required)` asks every client for a certificate issued by one of
+the authorities in `trust`, and trusts **only those** for it, never the machine's store. Required, a
+client with none fails its handshake; not required, it is let in and the server reads nothing. A
+certificate that is sent and does not verify fails the handshake either way. Called again, it trusts
+more and the last `required` stands. A server chosen by `proceed` brings its own request.
+
+`Client.present(certificate, key)` gives a client a chain, leaf first, and its key, sent only to a
+server that asks. The pair is checked on a context of its own before it is kept, so a refusal leaves
+the client as it was, and a client presents one certificate: a second call is refused.
+
+**A resumed session answers what OpenSSL kept of it**: a client resuming reads the server's whole
+chain again; a server resuming reads the client's leaf alone, since a ticket or the session cache
+keeps the peer's certificate and not its chain. A server that asks for certificates and was given no
+`session_id_context` takes the SHA-256 of its certificate as one, because OpenSSL resumes nothing for
+such a server without one.
+
 ### One context, every thread
 
 `client()` answers a `&sync Client` and `server(...)` a `&sync Server`: **build one context and hand it
@@ -201,7 +234,8 @@ and the context is freed when the last of them and the last name for it are gone
 **A context is configured before its first connection and never after.** OpenSSL lets `SSL_new` run
 on several threads at once, but nothing about changing a setting while another thread's handshake reads
 it. So the first `connect` or `accept` seals the context, and every setter after that — `trust`,
-`offer`, the version setters and the session settings below — answers an `Error` instead of racing. A
+`offer`, `present`, `request_client_certificates`, the version setters and the session settings
+below — answers an `Error` instead of racing. A
 lock makes the seal exact: a setter that began before the first connection has finished before its
 `SSL_new`. After the seal nothing takes the lock again.
 
@@ -419,7 +453,7 @@ sudo pacman -S openssl          # Arch
 
 ## Testing
 
-`sysl test .` — 237 tests, **none of which needs a network.**
+`sysl test .` — 262 tests, **none of which needs a network.**
 
 **The primitives are checked against the documents that define them, not against the `openssl`
 command** — two views of one library agree with each other's mistakes.
@@ -458,6 +492,16 @@ The ClientHello tests drive a real client for the choice itself (certificate, pr
 under TLS 1.2 and 1.3), carry its bytes by hand one at a time, in small records and edited in flight, and
 write out byte by byte the malformed hellos no client sends, checking the alert each is answered with.
 
+The certificate tests stand up a root, an intermediate, a server leaf and a client leaf, and a stranger
+root with a leaf of its own, and check every certificate a stream answers against the base64 of the
+PEM it was handed over in, under TLS 1.2 and 1.3: the server's chain at a client, a lone leaf counted
+once, the client's chain at a server that asked and nothing at one that did not, a client with none
+let in or refused by `required`, an untrusted client certificate refused either way, a resumed session
+at both ends, before and part way through a handshake, and a server chosen by `proceed` asking where
+the paused one did not and the other way round. Skipping the leaf check, the verify mode carried by
+`proceed`, the default id context, `required`, and checking `present` before keeping it were each
+broken on purpose and turned a test red.
+
 That is the memory-BIO design paying for itself twice over. The client tests drive the real OpenSSL
 through the real buffers with only the peer missing. The server tests stand a `Client` and a `Server`
 up **in one process and cross their buffers by hand**: a complete handshake, a self-signed
@@ -481,7 +525,8 @@ than assumed.
 
 ## What is missing
 
-A ticket-key rotation callback (see above for why there is none), client certificates, and building a key from a
+A ticket-key rotation callback (see above for why there is none), a client choosing among several
+certificates by the authorities a server names, and building a key from a
 JWKS document's `n`/`e` or `x`/`y` rather than from PEM. None is hard; none has a consumer yet.
 
 Among the primitives, deliberately:

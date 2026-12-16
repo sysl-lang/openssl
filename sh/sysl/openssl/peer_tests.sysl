@@ -1,0 +1,571 @@
+// What `peer_certificates`, `request_client_certificates` and `Client.present` claim, run without a
+// network.
+//
+// **Two `Stream`s in one process with their buffers crossed by hand**, as in `server_tests.sysl`: the
+// certificates a peer presents are what a real handshake carries, so the real handshake is driven.
+//
+// The fixtures are a root, an intermediate under it, and a server leaf (`localhost`) and a client leaf
+// under the intermediate, plus a stranger root with a client leaf of its own. Every one is P-256 and
+// good for a hundred years. **The DER a stream answers is checked against the PEM's own base64**,
+// which is the encoding the certificate was handed over in, so nothing OpenSSL computes is the oracle.
+
+module sh.sysl.openssl
+@tests
+
+import sh.sysl.openssl.c
+import sysl.encoding.{Alphabet, base64_string}
+import sysl.harness.*
+import sysl.buf.{Buf, buf}
+
+private root() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBeDCCAR6gAwIBAgIUCwXMbwnzn0WYYe88bf0F4HYecF4wCgYIKoZIzj0EAwIw
+    GTEXMBUGA1UEAwwOUGVlciBUZXN0IFJvb3QwIBcNMjYxMjE2MDMyMDAxWhgPMjEy
+    NjExMjIwMzIwMDFaMBkxFzAVBgNVBAMMDlBlZXIgVGVzdCBSb290MFkwEwYHKoZI
+    zj0CAQYIKoZIzj0DAQcDQgAE1jq9YSrpVwmqUG7QfdUg2fRlTgJ7kezCzwrqSSTl
+    Womf7eM46LOxpGjIkIPRdUl2hcMnSfX4U1T0NQEN6SPcVaNCMEAwDwYDVR0TAQH/
+    BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFKfgC9y9sYgnzzNHujFh
+    GkwE8Kd/MAoGCCqGSM49BAMCA0gAMEUCIBJ+wsCcikHWrH+hh336Yh6iWOllzMqA
+    NcoVKORDXSpzAiEAxSedUixb3X+FjicqGijJuLIEif5ptq/DDxO4648gTo0=
+    -----END CERTIFICATE-----
+    """
+
+private intermediate() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBmDCCAT+gAwIBAgIJAK1pZIJUAA8dMAoGCCqGSM49BAMCMBkxFzAVBgNVBAMM
+    DlBlZXIgVGVzdCBSb290MCAXDTI2MTIxNjAzMjAwMVoYDzIxMjYxMTIyMDMyMDAx
+    WjAhMR8wHQYDVQQDDBZQZWVyIFRlc3QgSW50ZXJtZWRpYXRlMFkwEwYHKoZIzj0C
+    AQYIKoZIzj0DAQcDQgAEO/ZyTqw6Qw2du55DrplpjQP0T8Gt2BwXnFRofNx8cFp1
+    J8EtzKPDFnu4TIxkxoecEsrifHwSQ6oaUMJfAHrmbqNmMGQwEgYDVR0TAQH/BAgw
+    BgEB/wIBADAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFOckTWpUI7kMuMRUCSyC
+    rn33h2L/MB8GA1UdIwQYMBaAFKfgC9y9sYgnzzNHujFhGkwE8Kd/MAoGCCqGSM49
+    BAMCA0cAMEQCIG1FU6TE7AR4BrQdAae76UWhc9ngqOEzoA9BLWZDxvjdAiAozVoi
+    pEf93RP+xrL8C2fiwJ72qfLkY/pOwaYdT4zz0w==
+    -----END CERTIFICATE-----
+    """
+
+private server_leaf() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBuzCCAWGgAwIBAgIJANXHfXoX5k8OMAoGCCqGSM49BAMCMCExHzAdBgNVBAMM
+    FlBlZXIgVGVzdCBJbnRlcm1lZGlhdGUwIBcNMjYxMjE2MDMyMDAxWhgPMjEyNjEx
+    MjIwMzIwMDFaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG
+    SM49AwEHA0IABBtCMTuHLcDIBZJxv9mwpQmjngaEvEf+yWbFLzK1m/JKdP6/KC9R
+    PlAJ/csXdA7Ya4MENaaIn1yE0VbO61qs82ijgYwwgYkwDAYDVR0TAQH/BAIwADAO
+    BgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwFAYDVR0RBA0wC4IJ
+    bG9jYWxob3N0MB8GA1UdIwQYMBaAFOckTWpUI7kMuMRUCSyCrn33h2L/MB0GA1Ud
+    DgQWBBTV/vyefgt69NBD1bh18oqevJxxlTAKBggqhkjOPQQDAgNIADBFAiAND3Gj
+    LRXaeGSNjhf6CI2cVEqMPhPnWokydSmilXTgXwIhAL4FyQjdv1OhaH2T/d+e5Uyi
+    nanl6IqjH4GSufKxs5tt
+    -----END CERTIFICATE-----
+    """
+
+private server_key() -> string = raw"""
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg4ig8Vnlcdd84BKqo
+    FOlk3CqyTxCh2uH+vpG/UQr/w9ShRANCAAQbQjE7hy3AyAWScb/ZsKUJo54GhLxH
+    /slmxS8ytZvySnT+vygvUT5QCf3LF3QO2GuDBDWmiJ9chNFWzutarPNo
+    -----END PRIVATE KEY-----
+    """
+
+private client_leaf() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBqzCCAVCgAwIBAgIJAKHEhFAI4bfRMAoGCCqGSM49BAMCMCExHzAdBgNVBAMM
+    FlBlZXIgVGVzdCBJbnRlcm1lZGlhdGUwIBcNMjYxMjE2MDMyMDAxWhgPMjEyNjEx
+    MjIwMzIwMDFaMBsxGTAXBgNVBAMMEFBlZXIgVGVzdCBDbGllbnQwWTATBgcqhkjO
+    PQIBBggqhkjOPQMBBwNCAATtYVSb2mjeS6e1h3+fe9yWk1yPGkQTjB7PnTJOSuUQ
+    qJVyLRIM2+DK2TxT7aPrvLV7gYLswap1W1AV1Ei5Edo6o3UwczAMBgNVHRMBAf8E
+    AjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDAjAfBgNVHSME
+    GDAWgBTnJE1qVCO5DLjEVAksgq5994di/zAdBgNVHQ4EFgQU2EvnlRrSdQF1QF9j
+    Kwb9eUj1dKUwCgYIKoZIzj0EAwIDSQAwRgIhAJSw2NTodMYmvGBb3Rhdiend4/1n
+    EgXqRAy2VfMsCDqsAiEAhDOCMFsZBk1qzMTdd0jpKf0hE1uqzRwy7Gl1wtAIBlg=
+    -----END CERTIFICATE-----
+    """
+
+private client_key() -> string = raw"""
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgzijBD3x8i0YV5dAY
+    CXEgOW0Rs0cUvVI3m54bb99ZTWuhRANCAATtYVSb2mjeS6e1h3+fe9yWk1yPGkQT
+    jB7PnTJOSuUQqJVyLRIM2+DK2TxT7aPrvLV7gYLswap1W1AV1Ei5Edo6
+    -----END PRIVATE KEY-----
+    """
+
+// A root nothing here trusts, and a client leaf it issued.
+private stranger() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBgTCCASagAwIBAgIUJP4JqlPwnx6GwBccClOcYQZVb1UwCgYIKoZIzj0EAwIw
+    HTEbMBkGA1UEAwwSUGVlciBUZXN0IFN0cmFuZ2VyMCAXDTI2MTIxNjAzMjAwMVoY
+    DzIxMjYxMTIyMDMyMDAxWjAdMRswGQYDVQQDDBJQZWVyIFRlc3QgU3RyYW5nZXIw
+    WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQB456HCyZ/IofIcNya0pIcdo/9ft+q
+    tdBZM016aIj8YW2lk0hsWq/W19tLU/efQweNV/Atfh5qvcgxevT8IQwOo0IwQDAP
+    BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUE5vb0bz4
+    4xV/L4CXzLKMVZlS0mIwCgYIKoZIzj0EAwIDSQAwRgIhANnCHHtzZio/YCP2uJEe
+    t0smdaWQwdHzqv4ac4T+FUKbAiEAhIE8TTMm79l1ALeM8flW6HPom6ryEVYIuoIU
+    gztndsc=
+    -----END CERTIFICATE-----
+    """
+
+private stray() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBqzCCAVGgAwIBAgIIGqWECc8yuCIwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwS
+    UGVlciBUZXN0IFN0cmFuZ2VyMCAXDTI2MTIxNjAzMjAwMloYDzIxMjYxMTIyMDMy
+    MDAyWjAhMR8wHQYDVQQDDBZQZWVyIFRlc3QgU3RyYXkgQ2xpZW50MFkwEwYHKoZI
+    zj0CAQYIKoZIzj0DAQcDQgAEYchu8Tq5PKY4Gt7Q9f8+jNUr1Pv6McAx54UdtA/K
+    8BUVBuguOQPlN4eP48QptjNj/ec6KMIABCAdNy8+GpW/zaN1MHMwDAYDVR0TAQH/
+    BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwIwHwYDVR0j
+    BBgwFoAUE5vb0bz44xV/L4CXzLKMVZlS0mIwHQYDVR0OBBYEFNcQfR4Fz/P8YgFv
+    iqu9fTwAaBcWMAoGCCqGSM49BAMCA0gAMEUCIQCzmISZ+YX5+GAfP9FB9gfRApyk
+    Iv+ZHUeEnkuU0r1ebgIgI7FjKSJKSkUxRql6ZmPvq2CB2SKbSdaHvm/8dOzJhv8=
+    -----END CERTIFICATE-----
+    """
+
+private stray_key() -> string = raw"""
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgS3KaiCd8QDjq5udO
+    ybCeWi2aorKrktPgalmIi4xv8mOhRANCAARhyG7xOrk8pjga3tD1/z6M1SvU+/ox
+    wDHnhR20D8rwFRUG6C45A+U3h4/jxCm2M2P95zoowgAEIB03Lz4alb/N
+    -----END PRIVATE KEY-----
+    """
+
+private pump(from: &Stream, to: &Stream)
+    var out: [16384]u8
+
+    loop
+        val n = from.outgoing(out[0..<16384])
+
+        if n == 0 then break
+
+        to.incoming(out[0..<n]).unwrap()
+    end loop
+end pump
+
+private settle(cl: &Stream, sv: &Stream) -> Result[unit, Error]
+    for round in 0..<16
+        val a = cl.handshake()?
+
+        pump(cl, sv)
+
+        val b = sv.handshake()?
+
+        pump(sv, cl)
+
+        if a == Step.Done && b == Step.Done then return Ok(())
+    end for
+
+    Err(fail(c.SSL_ERROR_SSL, "the handshake never settled"))
+end settle
+
+// The base64 inside a PEM block: every line but the `-----` ones, with the indentation and line ends
+// taken out.
+private body(pem: string) -> Buf[u8]
+    var out: Buf[u8] = buf()
+    var fence = false
+    var start = true
+
+    for b in pem.bytes
+        if start then fence = b == u8('-')
+
+        start = b == u8('\n')
+
+        if !fence && b != u8('\n') && b != u8(' ') then out.push(b)
+
+    out
+end body
+
+// Whether `der` is the certificate `pem` holds.
+private holds(der: []const u8, pem: string) -> bool =
+    base64_string(der, Alphabet.Standard, true).bytes == body(pem).view()
+
+// A client trusting the test root and speaking `version` alone.
+private speaking(version: Version) -> &sync Client
+    val cl = client().unwrap()
+
+    cl.trust(root().bytes).unwrap()
+    cl.versions(version, version).unwrap()
+
+    cl
+end speaking
+
+// The server presenting its leaf and the intermediate, as a public authority's chain is presented.
+private chained() -> &sync Server = server(s"${server_leaf()}${intermediate()}".bytes, server_key().bytes).unwrap()
+
+// The same server asking for a client certificate from the test root.
+private asking(required: bool) -> &sync Server
+    val sv = chained()
+
+    sv.request_client_certificates(root().bytes, required).unwrap()
+
+    sv
+end asking
+
+// The client leaf and the intermediate, which is what a server trusting the root alone can verify.
+private client_chain() -> string = s"${client_leaf()}${intermediate()}"
+
+// A client at `version` presenting the client leaf and the intermediate.
+private presenting(version: Version) -> &sync Client
+    val cl = speaking(version)
+
+    cl.present(client_chain().bytes, client_key().bytes).unwrap()
+
+    cl
+end presenting
+
+// One connection, settled.
+private met(cl: &sync Client, sv: &sync Server) -> Result[(&Stream, &Stream), Error]
+    val a = connect(cl, "localhost")?
+    val b = accept(sv)?
+
+    settle(a, b)?
+
+    Ok((a, b))
+end met
+
+private both() -> [2]Version = [Version.Tls12, Version.Tls13]
+
+// -- what a client reads --------------------------------------------------------------------------------
+
+@test
+a_client_reads_the_servers_leaf_and_then_its_intermediate()
+    for version in both()
+        val (a, _) = met(speaking(version), chained()).unwrap()
+        val got = a.peer_certificates().unwrap()
+
+        assert_eq(got.len(), 2)
+        assert(holds(got[0].view(), server_leaf()), "the first certificate was not the server's leaf")
+        assert(holds(got[1].view(), intermediate()), "the second certificate was not the intermediate")
+
+@test
+a_client_reads_a_server_presenting_its_leaf_alone_as_one_certificate()
+    // **The leaf is not counted twice**: OpenSSL's client-side chain holds it already.
+    for version in both()
+        val cl = speaking(version)
+
+        cl.trust(intermediate().bytes).unwrap()
+
+        val (a, _) = met(cl, server(server_leaf().bytes, server_key().bytes).unwrap()).unwrap()
+        val got = a.peer_certificates().unwrap()
+
+        assert_eq(got.len(), 1)
+        assert(holds(got[0].view(), server_leaf()), "a lone leaf was not the server's")
+
+@test
+the_certificates_are_the_same_every_time_they_are_read()
+    val (a, b) = met(presenting(Version.Tls13), asking(true)).unwrap()
+
+    for i in 0..<3
+        val mine = a.peer_certificates().unwrap()
+        val theirs = b.peer_certificates().unwrap()
+
+        assert_eq(mine.len(), 2)
+        assert_eq(theirs.len(), 2)
+        assert(holds(mine[1].view(), intermediate()), "a second read answered something else")
+        assert(holds(theirs[0].view(), client_leaf()), "a second read answered something else")
+
+@test
+the_certificates_outlive_the_streams_they_were_read_from()
+    var kept: Buf[Buf[u8]] = buf()
+
+    for i in 0..<2
+        val (a, _) = met(speaking(Version.Tls13), chained()).unwrap()
+
+        kept = a.peer_certificates().unwrap()
+
+    assert_eq(kept.len(), 2)
+    assert(holds(kept[0].view(), server_leaf()), "the certificates read did not outlive their stream")
+
+// -- what a server reads ----------------------------------------------------------------------------------
+
+@test
+a_server_that_asks_for_nothing_reads_no_certificates_even_from_a_client_that_has_one()
+    for version in both()
+        val (a, b) = met(presenting(version), chained()).unwrap()
+
+        assert_eq(b.peer_certificates().unwrap().len(), 0)
+        assert_eq(a.peer_certificates().unwrap().len(), 2)
+
+@test
+a_server_that_asks_reads_the_clients_leaf_and_then_its_intermediate()
+    // **Leaf first at a server too**, where OpenSSL's own chain leaves the leaf out.
+    for version in both()
+        for required in [false, true]
+            val (_, b) = met(presenting(version), asking(required)).unwrap()
+            val got = b.peer_certificates().unwrap()
+
+            assert_eq(got.len(), 2)
+            assert(holds(got[0].view(), client_leaf()), "the first certificate was not the client's leaf")
+            assert(holds(got[1].view(), intermediate()), "the second certificate was not the intermediate")
+
+@test
+a_server_reads_a_client_presenting_its_leaf_alone_as_one_certificate()
+    for version in both()
+        val sv = chained()
+
+        sv.request_client_certificates(s"${root()}${intermediate()}".bytes, true).unwrap()
+
+        val cl = speaking(version)
+
+        cl.present(client_leaf().bytes, client_key().bytes).unwrap()
+
+        val (_, b) = met(cl, sv).unwrap()
+        val got = b.peer_certificates().unwrap()
+
+        assert_eq(got.len(), 1)
+        assert(holds(got[0].view(), client_leaf()), "a lone client leaf was not read")
+
+@test
+a_server_asking_without_requiring_lets_in_a_client_with_none_and_reads_nothing()
+    for version in both()
+        val (a, b) = met(speaking(version), asking(false)).unwrap()
+
+        assert_eq(b.peer_certificates().unwrap().len(), 0)
+        assert_eq(a.peer_certificates().unwrap().len(), 2)
+
+@test
+a_server_requiring_a_certificate_refuses_a_client_with_none()
+    for version in both()
+        assert(met(speaking(version), asking(true)).is_err(), "a client with no certificate was let in")
+
+@test
+a_client_certificate_from_an_authority_not_trusted_is_refused_even_when_not_required()
+    for version in both()
+        for required in [false, true]
+            val cl = speaking(version)
+
+            cl.present(stray().bytes, stray_key().bytes).unwrap()
+
+            assert(met(cl, asking(required)).is_err(), "a certificate from an untrusted authority was let in")
+
+@test
+a_server_trusts_only_the_authorities_it_was_given_for_client_certificates()
+    // The stranger's leaf is let in once the stranger is among them, and the test root's is then not.
+    val sv = chained()
+
+    sv.request_client_certificates(stranger().bytes, true).unwrap()
+
+    val cl = speaking(Version.Tls13)
+
+    cl.present(stray().bytes, stray_key().bytes).unwrap()
+
+    val (_, b) = met(cl, sv).unwrap()
+
+    assert(holds(b.peer_certificates().unwrap()[0].view(), stray()), "the stranger's leaf was not read")
+    assert(met(presenting(Version.Tls13), sv).is_err(), "a client certificate from an authority not given was let in")
+
+@test
+asking_again_trusts_more_and_the_last_requirement_stands()
+    val sv = chained()
+
+    sv.request_client_certificates(stranger().bytes, true).unwrap()
+    sv.request_client_certificates(root().bytes, false).unwrap()
+
+    met(presenting(Version.Tls13), sv).unwrap()
+
+    val cl = speaking(Version.Tls13)
+
+    cl.present(stray().bytes, stray_key().bytes).unwrap()
+    met(cl, sv).unwrap()
+
+    // Not required any more.
+    val (_, b) = met(speaking(Version.Tls13), sv).unwrap()
+
+    assert_eq(b.peer_certificates().unwrap().len(), 0)
+
+// -- before and after -----------------------------------------------------------------------------------
+
+@test
+before_the_handshake_both_ends_answer_an_error()
+    val a = connect(presenting(Version.Tls13), "localhost").unwrap()
+    val b = accept(asking(true)).unwrap()
+
+    assert(a.peer_certificates().is_err(), "a client read certificates before its handshake")
+    assert(b.peer_certificates().is_err(), "a server read certificates before its handshake")
+
+@test
+a_client_holding_the_servers_certificate_part_way_through_its_handshake_answers_an_error()
+    // Under TLS 1.2 the client has the server's certificate after one round and is not finished.
+    val a = connect(speaking(Version.Tls12), "localhost").unwrap()
+    val b = accept(chained()).unwrap()
+
+    a.handshake().unwrap()
+    pump(a, b)
+    b.handshake().unwrap()
+    pump(b, a)
+
+    assert(a.handshake().unwrap() == Step.Wants, "a TLS 1.2 client finished in one round")
+    assert(a.peer_certificates().is_err(), "a client read certificates part way through its handshake")
+
+@test
+after_a_handshake_that_failed_both_ends_answer_an_error()
+    val a = connect(client().unwrap(), "localhost").unwrap()
+    val b = accept(chained()).unwrap()
+
+    assert(settle(a, b).is_err(), "a client trusting nothing accepted the test root")
+    assert(a.peer_certificates().is_err(), "a failed handshake answered certificates")
+    assert(b.peer_certificates().is_err(), "a failed handshake answered certificates")
+
+// One connection that offers `offered`, reads once to take in a TLS 1.3 ticket, and closes both ends
+// so the session is kept: the client's certificates, the server's, whether both resumed, and the
+// session left behind.
+struct Seen
+    client_saw: Buf[Buf[u8]]
+    server_saw: Buf[Buf[u8]]
+    reused: bool
+    session: Option[&sync Session]
+
+private seen(cl: &sync Client, sv: &sync Server, offered: Option[&sync Session]) -> Seen
+    val a = connect(cl, "localhost").unwrap()
+    val b = accept(sv).unwrap()
+
+    offered match
+        Some(s) -> a.resume(s).unwrap()
+        None -> ()
+
+    settle(a, b).unwrap()
+
+    var got: [64]u8
+
+    a.receive(got[0..<64]).unwrap()
+
+    assert_eq(a.reused(), b.reused())
+
+    val made = Seen(a.peer_certificates().unwrap(), b.peer_certificates().unwrap(), a.reused(), a.session())
+
+    a.close()
+    pump(a, b)
+    b.close()
+    pump(b, a)
+
+    made
+end seen
+
+@test
+a_resumed_session_answers_the_servers_chain_at_the_client_and_the_clients_leaf_at_the_server()
+    for version in both()
+        val cl = presenting(version)
+        val sv = asking(true)
+        val first = seen(cl, sv, None)
+
+        assert(!first.reused, "a first connection resumed")
+        assert_eq(first.server_saw.len(), 2)
+
+        val again = seen(cl, sv, Some(first.session.expect("a server asking for certificates left nothing to resume")))
+
+        assert(again.reused, "a server asking for certificates did not resume a session")
+        assert_eq(again.client_saw.len(), 2)
+        assert(holds(again.client_saw[0].view(), server_leaf()), "a resumed client did not read the server's leaf")
+        assert(holds(again.client_saw[1].view(), intermediate()), "a resumed client did not read the intermediate")
+        assert_eq(again.server_saw.len(), 1)
+        assert(holds(again.server_saw[0].view(), client_leaf()), "a resumed server did not read the client's leaf")
+
+@test
+a_server_asking_for_certificates_under_its_own_id_context_resumes_too()
+    val sv = chained()
+
+    sv.session_id_context("named".bytes).unwrap()
+    sv.request_client_certificates(root().bytes, true).unwrap()
+
+    val cl = presenting(Version.Tls13)
+    val first = seen(cl, sv, None)
+
+    assert(seen(cl, sv, first.session).reused, "a named server asking for certificates did not resume")
+
+// -- a server chosen from the ClientHello -----------------------------------------------------------------
+
+// One connection through `front`, paused, answered by `chosen`.
+private chosen(cl: &sync Client, front: &sync Server, with: &sync Server) -> Result[(&Stream, &Stream), Error]
+    val a = connect(cl, "localhost")?
+    val b = accept_paused(front)?
+
+    a.handshake()?
+    pump(a, b)
+
+    assert(b.handshake()? == Step.Wants, "a paused session went on with no server chosen")
+
+    b.proceed(with)?
+    settle(a, b)?
+
+    Ok((a, b))
+end chosen
+
+@test
+a_chosen_server_asks_for_a_certificate_when_the_one_paused_on_did_not()
+    for version in both()
+        assert(chosen(speaking(version), chained(), asking(true)).is_err(), "the chosen server's requirement was not carried")
+
+        val (_, b) = chosen(presenting(version), chained(), asking(true)).unwrap()
+
+        assert_eq(b.peer_certificates().unwrap().len(), 2)
+
+@test
+a_chosen_server_that_does_not_ask_reads_nothing_when_the_one_paused_on_did()
+    for version in both()
+        val (_, b) = chosen(presenting(version), asking(true), chained()).unwrap()
+
+        assert_eq(b.peer_certificates().unwrap().len(), 0)
+
+// -- configuring them --------------------------------------------------------------------------------------
+
+@test
+a_client_presents_one_certificate_and_refuses_a_second()
+    val cl = speaking(Version.Tls13)
+
+    cl.present(client_chain().bytes, client_key().bytes).unwrap()
+
+    assert(cl.present(stray().bytes, stray_key().bytes).is_err(), "a second certificate was taken")
+
+    // The first stands.
+    val (_, b) = met(cl, asking(true)).unwrap()
+
+    assert(holds(b.peer_certificates().unwrap()[0].view(), client_leaf()), "the first certificate did not stand")
+
+@test
+a_certificate_refused_by_present_leaves_the_client_presenting_nothing()
+    for (certificate, key) in [(client_chain(), stray_key()), ("not a certificate", client_key()), (client_chain(), "not a key"), ("", client_key()), (client_chain(), "")]
+        val cl = speaking(Version.Tls13)
+
+        assert(cl.present(certificate.bytes, key.bytes).is_err(), "a pair that does not go together was taken")
+
+        val (_, b) = met(cl, asking(false)).unwrap()
+
+        assert_eq(b.peer_certificates().unwrap().len(), 0)
+        assert(met(cl, asking(true)).is_err(), "a refused certificate was presented")
+
+@test
+a_client_whose_first_certificate_was_refused_may_present_another()
+    val cl = speaking(Version.Tls13)
+
+    assert(cl.present(client_chain().bytes, stray_key().bytes).is_err())
+
+    cl.present(client_chain().bytes, client_key().bytes).unwrap()
+
+    val (_, b) = met(cl, asking(true)).unwrap()
+
+    assert(holds(b.peer_certificates().unwrap()[0].view(), client_leaf()), "the second try was not presented")
+
+@test
+present_is_refused_once_the_client_has_connected()
+    val cl = speaking(Version.Tls13)
+
+    met(cl, chained()).unwrap()
+
+    assert(cl.present(client_leaf().bytes, client_key().bytes).is_err(), "a certificate was taken after a connection")
+
+@test
+asking_for_certificates_is_refused_with_nothing_to_trust_and_once_the_server_has_accepted()
+    for trust in ["", "not a certificate", server_key()]
+        assert(chained().request_client_certificates(trust.bytes, true).is_err(), s"`${trust}` was taken as authorities")
+
+    val sv = chained()
+
+    met(speaking(Version.Tls13), sv).unwrap()
+
+    assert(sv.request_client_certificates(root().bytes, true).is_err(), "a request was taken after a connection")
+
+@test
+a_refused_request_leaves_the_server_asking_for_nothing()
+    val sv = chained()
+
+    assert(sv.request_client_certificates("not a certificate".bytes, true).is_err())
+
+    val (_, b) = met(presenting(Version.Tls13), sv).unwrap()
+
+    assert_eq(b.peer_certificates().unwrap().len(), 0)

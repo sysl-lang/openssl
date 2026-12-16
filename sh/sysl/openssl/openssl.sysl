@@ -204,10 +204,13 @@ private bound(ctx: *c.SslCtx, min: Version, max: Version) -> Result[unit, Error]
     pin(ctx, c.SSL_CTRL_SET_MAX_PROTO_VERSION, max)
 end bound
 
-// Give a session the options and the version range of a context, which it otherwise has only from the
-// context it was made from. **The ceiling is lifted first**, so that neither bound is judged against one
-// that is about to go.
+// Give a session the options, the version range and the client-certificate request of a context, which
+// it otherwise has only from the context it was made from. **The ceiling is lifted first**, so that
+// neither bound is judged against one that is about to go. The authorities the request names and
+// trusts need no carrying: OpenSSL reads both from the session's current context.
 private carry(from: *c.SslCtx, to: *c.Ssl) -> Result[unit, Error]
+    c.ssl_set_verify(to, c.ctx_get_verify_mode(from), null)
+
     val options = c.ctx_get_options(from)
 
     c.ssl_clear_options(to, c.ssl_get_options(to) & ~options)
@@ -287,6 +290,9 @@ struct Client
     ctx: *c.SslCtx
     private gate: Gate
 
+    // Whether `present` has given this client a certificate. Written only under the gate's lock.
+    private presented: bool
+
     // Trust one more certificate authority, on top of the machine's own store.
     //
     // **Additive, and there is deliberately nothing here that lowers the bar.** A private authority,
@@ -335,6 +341,38 @@ struct Client
         val ctx = self.ctx
 
         self.gate.configure(() -> bound(ctx, min, max))
+
+    // Present `certificate`, a chain leaf first, and `key`, both PEM, to a server that asks for a
+    // certificate. **Nothing is sent to a server that does not ask**, and a server that asks names the
+    // authorities it trusts without this end choosing by them: this is the one certificate it has.
+    //
+    // **Checked whole before any of it is kept**: the pair is installed on a context of its own first,
+    // so a certificate that is not PEM, or a key that does not go with it, is an `Error` and leaves
+    // this client as it was. **Once only**: a second call is refused, since OpenSSL would keep the
+    // first chain beside the second leaf rather than replace it.
+    present(*self, certificate: []const u8, key: []const u8) -> Result[unit, Error]
+        val ctx = self.ctx
+        val me = self
+
+        self.gate.configure(() ->
+            if me.presented
+                return Err(Error(c.SSL_ERROR_SSL, 0, "this client already presents a certificate", 0))
+
+            val trial = c.ctx_new(c.tls_client_method())
+
+            if trial == null then return Err(fail(c.SSL_ERROR_SSL, "could not make a TLS context"))
+
+            val tried = credentials(trial, certificate, key)
+
+            c.ctx_free(trial)
+
+            tried?
+            credentials(ctx, certificate, key)?
+
+            me.presented = true
+
+            Ok(()))
+    end present
 end Client
 
 impl Drop for Client
@@ -385,6 +423,35 @@ private add_trust(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
     Ok(())
 end add_trust
 
+// Name every certificate in `pem` as an authority in a server's certificate request. Read after
+// `add_trust` has taken the same bytes, so they are known to hold certificates.
+private name_authorities(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
+    val bio = c.bio_new_mem_buf(as_ptr(pem), i32(pem.len))
+
+    if bio == null then return Err(fail(c.SSL_ERROR_SSL, "could not read the certificate"))
+
+    var named = true
+
+    loop
+        val x = c.pem_read_bio_x509(bio, null, null, null)
+
+        if x == null then break
+
+        // **The name is copied**, so the certificate is still this loop's to free.
+        named = c.ctx_add_client_ca(ctx, x) == 1
+
+        c.x509_free(x)
+
+        if !named then break
+    end loop
+
+    c.bio_free(bio)
+
+    if !named then return Err(fail(c.SSL_ERROR_SSL, "that authority could not be named"))
+
+    Ok(())
+end name_authorities
+
 // A TLS client trusting the machine's certificate store.
 //
 // **The store is the operating system's rather than one shipped here.** Go does this and Node does
@@ -404,7 +471,7 @@ client() -> Result[&sync Client, Error]
 
     if ctx == null then return Err(fail(c.SSL_ERROR_SSL, "could not make a TLS context"))
 
-    val made: &sync Client = Client(ctx, gate())
+    val made: &sync Client = Client(ctx, gate(), false)
 
     // **A refusal here is not survivable, so it is reported rather than warned about.** A client
     // that could not load the trust store would verify nothing, and a TLS client that verifies
@@ -497,8 +564,9 @@ struct Stream
             Some(made) -> if made.turn == Turn.Paused then Some(shown(made)) else None
             None -> None
 
-    // Go on with a paused session as `with`: its certificate, protocols, versions and `tickets` setting,
-    // whatever the server given to `accept_paused` had. Then drive `handshake` as before.
+    // Go on with a paused session as `with`: its certificate, protocols, versions, `tickets` setting
+    // and client-certificate request, whatever the server given to `accept_paused` had. Then drive
+    // `handshake` as before.
     //
     // **Two things stay the first server's: the ticket keys and the session cache**, which OpenSSL keeps
     // with the context a session was made from. So `ticket_keys`, `session_cache` and
@@ -584,17 +652,21 @@ struct Stream
     // abort the handshake, so this is a belt beside that brace -- and it is the check that would
     // still be here if a later version of this package ever grew a way to relax the first.
     private checked(&self) -> Result[Step, Error]
-        // **A server asked for no certificate, so there is none to be unhappy about.** OpenSSL
-        // answers `X509_V_OK` when it verified nothing, which would pass -- saying so here means
-        // the check reads as deliberate rather than as something that happens to hold.
-        self.under match
-            AsServer(_) -> return Ok(Step.Done)
-            AsClient(_) -> ()
+        // **A server that holds no client certificate has none to be unhappy about**: it asked for
+        // none, or one was not required and none came. OpenSSL answers `X509_V_OK` when it verified
+        // nothing, which would pass -- saying so here means the check reads as deliberate rather than
+        // as something that happens to hold.
+        val whose = self.under match
+            AsServer(_) ->
+                if c.ssl_get0_peer_certificate(self.ssl) == null then return Ok(Step.Done)
+
+                "client"
+            AsClient(_) -> "server"
 
         val verdict = c.ssl_get_verify_result(self.ssl)
 
         if verdict != c.X509_V_OK
-            return Err(Error(c.SSL_ERROR_SSL, u64(verdict), s"the server's certificate was not acceptable (X509 code ${verdict})", verdict))
+            return Err(Error(c.SSL_ERROR_SSL, u64(verdict), s"the ${whose}'s certificate was not acceptable (X509 code ${verdict})", verdict))
 
         Ok(Step.Done)
     end checked
@@ -692,6 +764,49 @@ struct Stream
 
         Ok(out)
     end export_keying_material
+
+    // The certificates the peer presented, each in DER: **the leaf first, then the rest of its chain
+    // in the order the peer sent it**, at both ends. A client reads the server's; a server reads the
+    // client's, and only when `request_client_certificates` asked for one -- so it is empty for a
+    // server that did not ask, and for a client that was not required to send one and sent none.
+    //
+    // **What a resumed session answers is what OpenSSL kept of it**, which is less than the
+    // handshake it resumes saw. A client resuming answers the whole chain again: the session it
+    // offered is the one that carried it. A server resuming has the client's leaf alone, since a
+    // ticket or the session cache keeps the peer's certificate and not its chain.
+    //
+    // **An `Error` until the handshake has finished**, as `export_keying_material` is: a client has
+    // the server's certificates in hand before it has checked them, and what has not been checked is
+    // not handed out. An empty answer always means the peer presented nothing.
+    peer_certificates(&self) -> Result[Buf[Buf[u8]], Error]
+        if c.ssl_is_init_finished(self.ssl) != 1
+            return Err(Error(c.SSL_ERROR_SSL, 0, "the peer's certificates cannot be read before the handshake has finished", 0))
+
+        var out: Buf[Buf[u8]] = buf()
+
+        val leaf = c.ssl_get0_peer_certificate(self.ssl)
+
+        if leaf == null then return Ok(out)
+
+        c.err_clear_error()
+
+        out.push(der(leaf)?)
+
+        val chain = c.ssl_get_peer_cert_chain(self.ssl)
+
+        if chain == null then return Ok(out)
+
+        // **A client's chain starts with the leaf and a server's does not**, so the first is skipped
+        // only where it is the leaf: one rule that holds at both ends.
+        for i in 0..<c.sk_num(chain)
+            val x: *c.X509 = ptr_cast(c.sk_value(chain, i))
+
+            if i == 0 && c.x509_cmp(x, leaf) == 0 then continue
+
+            out.push(der(x)?)
+
+        Ok(out)
+    end peer_certificates
 
     // The session this connection could be resumed from, or `None` while there is none worth keeping.
     //
@@ -858,6 +973,20 @@ end connect
 
 // -- the protocols on offer -------------------------------------------------------------------------
 
+// The DER encoding of a certificate, into storage of its own: asked for its length, then written there.
+private der(x: *c.X509) -> Result[Buf[u8], Error]
+    val len = c.i2d_x509(x, null)
+
+    if len <= 0 then return Err(fail(c.SSL_ERROR_SSL, "the certificate could not be encoded"))
+
+    var out = buf_filled(usize(len), u8(0))
+    var at = as_ptr(out.view_mut())
+
+    if c.i2d_x509(x, &at) != len then return Err(fail(c.SSL_ERROR_SSL, "the certificate could not be encoded"))
+
+    Ok(out)
+end der
+
 // The wire form of a protocol list: each name a length byte and then that many bytes.
 //
 // **Not a string with separators**, which is the shape a caller would guess at, so it is built here
@@ -993,6 +1122,38 @@ struct Server
             Ok(()))
     end session_id_context
 
+    // Ask every client for a certificate issued by one of the authorities in `trust`, PEM that may
+    // hold several. **Only those authorities are trusted for it**, never the machine's store: a
+    // client certificate is almost always from a private authority, and a public one vouches for a
+    // name rather than for a client. The authorities are named in the request.
+    //
+    // `required` false: a client that sends none is let in, and its `peer_certificates` is empty.
+    // `required` true: its handshake fails. **Either way a certificate sent and not acceptable ends
+    // the handshake**: there is no reading of a certificate that did not verify.
+    //
+    // **Additive, as `Client.trust` is**: called again it trusts more, and the last `required` stands.
+    //
+    // A server asking for certificates is one OpenSSL resumes sessions for only under a session id
+    // context, so where `session_id_context` has named none this gives the server the SHA-256 of its
+    // certificate, as `proceed` does. A session resumed keeps the client certificate it was made with.
+    request_client_certificates(*self, trust: []const u8, required: bool) -> Result[unit, Error]
+        val ctx = self.ctx
+        val me = self
+
+        self.gate.configure(() ->
+            add_trust(ctx, trust)?
+            name_authorities(ctx, trust)?
+
+            val mode = if required then c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT else c.SSL_VERIFY_PEER
+
+            c.ctx_set_verify(ctx, mode, null)
+
+            if !me.named && c.ctx_set_session_id_context(ctx, &me.identity[0], 32) != 1
+                return Err(fail(c.SSL_ERROR_SSL, "the session id context was refused"))
+
+            Ok(()))
+    end request_client_certificates
+
     // Issue session tickets (`true`, the default) or not.
     //
     // **A ticket is the whole session, encrypted under this server's ticket keys and kept by the
@@ -1107,14 +1268,7 @@ server(certificate: []const u8, key: []const u8) -> Result[&sync Server, Error]
 
     val made: &sync Server = Server(ctx, gate(), Alpn(buf(), ptr_cast(0usize), 0), [0; 32], false)
 
-    present(ctx, certificate)?
-    unlock(ctx, key)?
-
-    // **A key that does not go with the certificate is caught nowhere else.** Both calls above
-    // succeed on a mismatched pair, and the handshake then fails at the *peer* with a decrypt error
-    // that says nothing about this end at all.
-    if c.ctx_check_private_key(ctx) != 1
-        return Err(fail(c.SSL_ERROR_SSL, "the private key does not go with the certificate"))
+    credentials(ctx, certificate, key)?
 
     if c.x509_digest(c.ctx_get0_certificate(ctx), c.sha256(), &made.identity[0], null) != 1
         return Err(fail(c.SSL_ERROR_SSL, "the certificate could not be digested"))
@@ -1127,8 +1281,22 @@ server(certificate: []const u8, key: []const u8) -> Result[&sync Server, Error]
     Ok(made)
 end server
 
+// Install a certificate chain and its key on a context, at either end.
+private credentials(ctx: *c.SslCtx, certificate: []const u8, key: []const u8) -> Result[unit, Error]
+    install(ctx, certificate)?
+    unlock(ctx, key)?
+
+    // **A key that does not go with the certificate is caught nowhere else.** Both calls above
+    // succeed on a mismatched pair, and the handshake then fails at the *peer* with a decrypt error
+    // that says nothing about this end at all.
+    if c.ctx_check_private_key(ctx) != 1
+        return Err(fail(c.SSL_ERROR_SSL, "the private key does not go with the certificate"))
+
+    Ok(())
+end credentials
+
 // Read the certificate chain and install it.
-private present(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
+private install(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
     if pem.len == 0 then return Err(Error(c.SSL_ERROR_SSL, 0, "the certificate is empty", 0))
 
     val bio = c.bio_new_mem_buf(as_ptr(pem), i32(pem.len))
@@ -1170,7 +1338,7 @@ private present(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
     if found == 0 then return Err(fail(c.SSL_ERROR_SSL, "there was no certificate in those bytes"))
 
     Ok(())
-end present
+end install
 
 // Read the private key and install it.
 private unlock(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
@@ -1206,8 +1374,8 @@ end unlock
 // the memory buffers, the handshake, the reads and the writes are the same object -- which is what
 // the memory-BIO shape buys and the reason this package did not have to grow a second one.
 //
-// **No host name and no verification.** A server presents a certificate rather than checking one,
-// and asking a client for one is a different feature this package does not offer.
+// **No host name, and no verification unless asked for.** A server presents a certificate; it checks
+// one only where `request_client_certificates` has asked the client for one.
 //
 // **The first connection seals the context**: from here on its setters are refused.
 accept(of: &sync Server) -> Result[&Stream, Error] = begin(of, None)
