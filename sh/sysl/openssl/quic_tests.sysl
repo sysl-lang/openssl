@@ -72,9 +72,11 @@ struct Heard
     params: Buf[Buf[u8]]
     alerts: Buf[u8]
     order: Buf[u8]
+    // The `secrets` index of each secret, in the order it was handed out.
+    seq: Buf[usize]
 end Heard
 
-private heard() -> Heard = Heard([buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf()], [0, 0, 0, 0], buf(), buf(), buf())
+private heard() -> Heard = Heard([buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf()], [0, 0, 0, 0], buf(), buf(), buf(), buf())
 
 // Hand everything `from` produced to `to`, `step` bytes at a time, noting it in `log`.
 private deliver(from: &QuicTls, to: &QuicTls, log: *Heard, step: usize)
@@ -82,6 +84,7 @@ private deliver(from: &QuicTls, to: &QuicTls, log: *Heard, step: usize)
         from.poll() match
             Some(Secret(level, write, secret)) ->
                 log.secrets[nth(level) * 2 + (if write then 1 else 0)] = secret
+                log.seq.push(nth(level) * 2 + (if write then 1 else 0))
                 log.order.push(u8('s'))
             Some(Send(level, data)) ->
                 log.sent[nth(level)] += data.len()
@@ -173,6 +176,12 @@ private handshake_with(suite: Suite)
         assert(cs.secrets[l * 2 + 1].view() == ss.secrets[l * 2].view(), s"client write = server read at level ${l}")
         assert(ss.secrets[l * 2 + 1].view() == cs.secrets[l * 2].view(), s"server write = client read at level ${l}")
         assert(cs.secrets[l * 2 + 1].view() != cs.secrets[l * 2].view(), s"the two directions differ at level ${l}")
+
+    // Handshake secrets come before application secrets, at both ends: four secrets each.
+    for log in [&cs, &ss]
+        assert_eq(log.seq.len(), 4)
+        assert(log.seq[0] / 2 == 2 && log.seq[1] / 2 == 2, "the first two secrets are the handshake's")
+        assert(log.seq[2] / 2 == 3 && log.seq[3] / 2 == 3, "the last two secrets are the application's")
 
     for w in 0..<2usize
         assert_eq(cs.secrets[w].len(), 0)

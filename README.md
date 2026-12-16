@@ -282,6 +282,32 @@ handshake with no lock, so rewriting them while another thread decrypts a ticket
 Rotating is building a new `Server` with the new keys and accepting on it from then on; connections on
 the old one keep it alive until they end.
 
+## TLS for QUIC
+
+`quic_client(client, host, params)` and `quic_server(server, params)` answer a `QuicTls`: the TLS 1.3
+handshake of a QUIC connection (RFC 9001) on OpenSSL 3.5's third-party QUIC interface, with no
+transport of its own. The caller carries CRYPTO bytes: `provide(level, bytes)` what arrived, `advance()`
+to run the handshake, and `poll()` for what came out, in order: `Secret(level, write, bytes)`,
+`Send(level, bytes)`, `PeerParams(bytes)` and `Alert(code)`.
+
+**Bound:** `QuicTls` with `provide`, `advance`, `poll`, `suite`, `alpn`, `early_data`,
+`early_data_accepted`, `session`, `resume`, `reused` and `peer_certificates`; `Suite` and `Level`;
+`Client.suites` and `Server.suites` (the three TLS 1.3 suites, pinnable); `Client.keylog` and
+`Server.keylog` (an NSS key log file, for Wireshark); `Server.max_early_data` and
+`Session.max_early_data`. Resumption and 0-RTT work end to end, including a server rejecting 0-RTT.
+
+- **The suite is known at the first secret**, since QUIC derives packet keys the moment it has one.
+- **A `QuicTls` dropped mid-connection still leaves its session resumable**: QUIC sends no TLS
+  close, which OpenSSL would otherwise read as truncation and forget the session.
+- **A QUIC server's early-data limit is its own**: `Server.max_early_data` is a TLS-over-TCP setting
+  and changes nothing on a QUIC connection, whose tickets say 0xffffffff (RFC 9001 section 4.6.1)
+  with `early_data(true)` and 0 without.
+
+**Deliberately absent:** `SSL_CTX_set_allow_early_data_cb` (a server's per-connection 0-RTT decision
+callback); early data read or written over TLS-over-TCP streams (`Stream` has none); AES-128-CCM
+(not a QUIC suite). Initial keys, packet protection and header protection are the QUIC layer's, not
+TLS's, and are not here.
+
 ## Signing and verifying
 
 Enough to check a JWT's signature. **This is the crypto, not a JWT library** — a token is three
@@ -453,7 +479,7 @@ sudo pacman -S openssl          # Arch
 
 ## Testing
 
-`sysl test .` — 262 tests, **none of which needs a network.**
+`sysl test .` — 285 tests, **none of which needs a network.**
 
 **The primitives are checked against the documents that define them, not against the `openssl`
 command** — two views of one library agree with each other's mistakes.
