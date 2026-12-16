@@ -1,0 +1,77 @@
+// OpenSSL's third-party QUIC TLS interface (3.5), the cipher suites, early data and the key log,
+// declared verbatim from `ssl.h` and `core_dispatch.h`.
+//
+// **OpenSSL does the TLS 1.3 handshake and nothing of QUIC.** The QUIC stack carries the CRYPTO bytes
+// itself: OpenSSL hands each flight out through `crypto_send`, borrows what arrived through
+// `crypto_recv_rcd` / `crypto_release_rcd`, and announces each traffic secret through
+// `yield_secret`. The six callbacks travel in an `OSSL_DISPATCH` table, which OpenSSL reads during
+// `SSL_set_quic_tls_cbs` and does not keep.
+
+module sh.sysl.openssl.c
+
+@include("openssl/ssl.h")
+@include("openssl/core_dispatch.h")
+
+opaque struct SslCipher
+
+// One entry of an `OSSL_DISPATCH` table: a function number and the function. A table ends with an
+// entry whose number is zero.
+struct OsslDispatch
+    function_id: i32
+    function: *u8
+
+extern "SSL_set_quic_tls_cbs" ssl_set_quic_tls_cbs(ssl: *Ssl, table: *OsslDispatch, arg: *u8) -> i32
+
+// **The buffer must outlive its sending**: OpenSSL keeps the pointer, not a copy.
+extern "SSL_set_quic_tls_transport_params" ssl_set_quic_tls_transport_params(ssl: *Ssl, params: *u8, len: usize) -> i32
+
+// Refused (0) on a client whose session was not issued for QUIC early data, and on any `SSL` whose
+// handshake has begun.
+extern "SSL_set_quic_tls_early_data_enabled" ssl_set_quic_tls_early_data_enabled(ssl: *Ssl, enabled: i32) -> i32
+
+// Mark a session as closed cleanly. **`SSL_free` forgets the session of one that was not**, taking it
+// for a truncation attack -- which over QUIC, with no TLS close at all, would be every connection.
+extern "SSL_set_shutdown" ssl_set_shutdown(ssl: *Ssl, mode: i32)
+
+extern "SSL_get_early_data_status" ssl_get_early_data_status(ssl: *Ssl) -> i32
+extern "SSL_CTX_set_max_early_data" ctx_set_max_early_data(ctx: *SslCtx, max: u32) -> i32
+extern "SSL_SESSION_get_max_early_data" session_get_max_early_data(session: *SslSession) -> u32
+
+// The suite: `current` once a key change has happened, `pending` while one is being negotiated.
+extern "SSL_get_current_cipher" ssl_get_current_cipher(ssl: *Ssl) -> *SslCipher
+extern "SSL_get_pending_cipher" ssl_get_pending_cipher(ssl: *Ssl) -> *SslCipher
+extern "SSL_CIPHER_get_protocol_id" cipher_get_protocol_id(cipher: *SslCipher) -> u16
+
+// Early secrets come before either of those is set: they are the offered session's suite.
+extern "SSL_get_session" ssl_get_session(ssl: *Ssl) -> *SslSession
+extern "SSL_SESSION_get0_cipher" session_get0_cipher(session: *SslSession) -> *SslCipher
+
+// The TLS 1.3 suites, by OpenSSL's names joined with `:`. Copied.
+extern "SSL_CTX_set_ciphersuites" ctx_set_ciphersuites(ctx: *SslCtx, list: *u8) -> i32
+
+// **The key log callback has no user pointer**, so it finds its way home through the context's own
+// application data (index 0).
+extern "SSL_CTX_set_keylog_callback" ctx_set_keylog_callback(ctx: *SslCtx, cb: *extern(*Ssl, *u8))
+extern "SSL_get_SSL_CTX" ssl_get_ssl_ctx(ssl: *Ssl) -> *SslCtx
+extern "SSL_CTX_set_ex_data" ctx_set_ex_data(ctx: *SslCtx, idx: i32, data: *u8) -> i32
+extern "SSL_CTX_get_ex_data" ctx_get_ex_data(ctx: *SslCtx, idx: i32) -> *u8
+
+c const
+    OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND: i32 = "OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND"
+    OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD: i32 = "OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD"
+    OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RELEASE_RCD: i32 = "OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RELEASE_RCD"
+    OSSL_FUNC_SSL_QUIC_TLS_YIELD_SECRET: i32 = "OSSL_FUNC_SSL_QUIC_TLS_YIELD_SECRET"
+    OSSL_FUNC_SSL_QUIC_TLS_GOT_TRANSPORT_PARAMS: i32 = "OSSL_FUNC_SSL_QUIC_TLS_GOT_TRANSPORT_PARAMS"
+    OSSL_FUNC_SSL_QUIC_TLS_ALERT: i32 = "OSSL_FUNC_SSL_QUIC_TLS_ALERT"
+
+    OSSL_RECORD_PROTECTION_LEVEL_NONE: u32 = "OSSL_RECORD_PROTECTION_LEVEL_NONE"
+    OSSL_RECORD_PROTECTION_LEVEL_EARLY: u32 = "OSSL_RECORD_PROTECTION_LEVEL_EARLY"
+    OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE: u32 = "OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE"
+    OSSL_RECORD_PROTECTION_LEVEL_APPLICATION: u32 = "OSSL_RECORD_PROTECTION_LEVEL_APPLICATION"
+
+    SSL_SENT_SHUTDOWN: i32 = "SSL_SENT_SHUTDOWN"
+    SSL_RECEIVED_SHUTDOWN: i32 = "SSL_RECEIVED_SHUTDOWN"
+
+    SSL_EARLY_DATA_NOT_SENT: i32 = "SSL_EARLY_DATA_NOT_SENT"
+    SSL_EARLY_DATA_REJECTED: i32 = "SSL_EARLY_DATA_REJECTED"
+    SSL_EARLY_DATA_ACCEPTED: i32 = "SSL_EARLY_DATA_ACCEPTED"

@@ -1,0 +1,573 @@
+// What `QuicTls` claims, run as whole handshakes between a client and a server in memory: CRYPTO
+// bytes carried level by level from one to the other, as a QUIC connection would carry them.
+//
+// **The oracles are the other end and OpenSSL's own key log.** A secret one end writes under is the
+// one the other end reads under, and both are the line `SSLKEYLOGFILE` records for that level, so a
+// secret yielded at the wrong level, cut short or from the wrong end fails three ways.
+
+module sh.sysl.openssl
+@tests
+
+import sysl.harness.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, read_text, remove_dir_all}
+import sysl.text.from_utf8_unchecked
+
+private certificate() -> string = raw"""
+    -----BEGIN CERTIFICATE-----
+    MIIBlTCCATugAwIBAgIUNnjUBn4q7ivoXFJz0saQZ08Pg5swCgYIKoZIzj0EAwIw
+    FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDgyOTE3NTA0NVoYDzIxMjYwODA1
+    MTc1MDQ1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+    PQMBBwNCAARZbqWolNURbZ5e+9vJOe4TUurlpW+RHEs8akmv+IIIIA/rj97/iCuM
+    BhyvxVOtuyLYisY/u8tssfGB9Ae2cToOo2kwZzAdBgNVHQ4EFgQUVFT1Ath9z+UO
+    ZTtYvB+5kS4sWbowHwYDVR0jBBgwFoAUVFT1Ath9z+UOZTtYvB+5kS4sWbowDwYD
+    VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID
+    SAAwRQIgT5Z9B0gkwqI38hKMz4j6Qfz7soV1nIJDkQL2ybMM/v8CIQDL4P1sRuQe
+    l1AsfZSnSUHdcgf31iyWtYdG7TDjTT1SSQ==
+    -----END CERTIFICATE-----
+    """
+
+private key() -> string = raw"""
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBb9GvwtNPeyKbu1H
+    iKg570Z07OItc1S5qkEx3mMK0HGhRANCAARZbqWolNURbZ5e+9vJOe4TUurlpW+R
+    HEs8akmv+IIIIA/rj97/iCuMBhyvxVOtuyLYisY/u8tssfGB9Ae2cToO
+    -----END PRIVATE KEY-----
+    """
+
+// Each end's transport parameters: different lengths, so one delivered to the wrong end shows.
+private client_params() -> [4]u8 = [0x04, 0x02, 0x44, 0x00]
+private server_params() -> [6]u8 = [0x04, 0x02, 0x44, 0x00, 0x08, 0x01]
+
+private quic_trusting() -> &sync Client
+    val cl = client().unwrap()
+
+    cl.trust(certificate().bytes).unwrap()
+    cl.offer(["hq-interop"]).unwrap()
+
+    cl
+end quic_trusting
+
+private quic_tls_server() -> &sync Server
+    val sv = server(certificate().bytes, key().bytes).unwrap()
+
+    sv.offer(["hq-interop"]).unwrap()
+
+    sv
+end quic_tls_server
+
+// Level numbers, as OpenSSL counts them.
+private nth(level: Level) -> usize
+    level match
+        Initial -> 0
+        Early -> 1
+        Handshake -> 2
+        Application -> 3
+
+// Everything one end's `poll` handed out, sorted by kind. `secrets[l * 2 + w]` is the secret for
+// level `l`, written (`w` 1) or read (`w` 0); `order` is the kind of each event in turn.
+struct Heard
+    secrets: [8]Buf[u8]
+    sent: [4]usize
+    params: Buf[Buf[u8]]
+    alerts: Buf[u8]
+    order: Buf[u8]
+end Heard
+
+private heard() -> Heard = Heard([buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf()], [0, 0, 0, 0], buf(), buf(), buf())
+
+// Hand everything `from` produced to `to`, `step` bytes at a time, noting it in `log`.
+private deliver(from: &QuicTls, to: &QuicTls, log: *Heard, step: usize)
+    loop
+        from.poll() match
+            Some(Secret(level, write, secret)) ->
+                log.secrets[nth(level) * 2 + (if write then 1 else 0)] = secret
+                log.order.push(u8('s'))
+            Some(Send(level, data)) ->
+                log.sent[nth(level)] += data.len()
+                log.order.push(u8('d'))
+
+                var i: usize = 0
+
+                while i < data.len()
+                    val end = if i + step < data.len() then i + step else data.len()
+
+                    to.provide(level, data.view()[i..<end])
+
+                    // A byte at a time, the receiver is driven between pieces.
+                    if step == 1 then to.advance()
+
+                    i = end
+            Some(PeerParams(data)) ->
+                log.params.push(data)
+                log.order.push(u8('p'))
+            Some(Alert(code)) ->
+                log.alerts.push(code)
+                log.order.push(u8('a'))
+            None -> break
+    end loop
+end deliver
+
+// Drive both ends to the end of the handshake and through the server's tickets.
+private drive(cl: &QuicTls, sv: &QuicTls, cs: *Heard, ss: *Heard, step: usize) -> Result[unit, Error]
+    for round in 0..<16
+        val a = cl.advance()
+
+        deliver(cl, sv, cs, step)
+
+        val b = sv.advance()
+
+        deliver(sv, cl, ss, step)
+
+        a?
+        b?
+
+        if a.unwrap() == Step.Done && b.unwrap() == Step.Done
+            // Once more at the client, which is what reads the tickets.
+            cl.advance()?
+            deliver(cl, sv, cs, step)
+
+            return Ok(())
+        end if
+    end for
+
+    Err(Error(0, 0, "the QUIC handshake never settled", 0))
+end drive
+
+// One whole connection with the given client and server sessions, both freshly made.
+private pair(cl: &sync Client, sv: &sync Server) -> (&QuicTls, &QuicTls)
+    val c = quic_client(cl, "localhost", client_params()[0..<4]).unwrap()
+    val s = quic_server(sv, server_params()[0..<6]).unwrap()
+
+    (c, s)
+end pair
+
+private secret_len(suite: Suite) -> usize
+    suite match
+        Aes256GcmSha384 -> 48
+        _ -> 32
+
+// The handshake with one suite pinned at the server, checked end to end.
+private handshake_with(suite: Suite)
+    val sv = quic_tls_server()
+
+    sv.suites([suite]).unwrap()
+
+    val (c, s) = pair(quic_trusting(), sv)
+    var cs = heard()
+    var ss = heard()
+
+    drive(c, s, &cs, &ss, 4096).unwrap()
+
+    assert(c.suite() == Some(suite), "the client's suite")
+    assert(s.suite() == Some(suite), "the server's suite")
+
+    // Handshake and application secrets, both directions, at both ends; none early, none initial
+    // (QUIC derives the Initial keys itself, from the connection ID).
+    for l in [2usize, 3]
+        for w in 0..<2usize
+            assert_eq(cs.secrets[l * 2 + w].len(), secret_len(suite))
+            assert_eq(ss.secrets[l * 2 + w].len(), secret_len(suite))
+
+        // What one end writes under, the other reads under.
+        assert(cs.secrets[l * 2 + 1].view() == ss.secrets[l * 2].view(), s"client write = server read at level ${l}")
+        assert(ss.secrets[l * 2 + 1].view() == cs.secrets[l * 2].view(), s"server write = client read at level ${l}")
+        assert(cs.secrets[l * 2 + 1].view() != cs.secrets[l * 2].view(), s"the two directions differ at level ${l}")
+
+    for w in 0..<2usize
+        assert_eq(cs.secrets[w].len(), 0)
+        assert_eq(cs.secrets[2 + w].len(), 0)
+
+    // The client's flight is Initial then Handshake; the server's Initial, Handshake, and its
+    // tickets at the application level. Nothing is sent early.
+    assert(cs.sent[0] > 0 && cs.sent[2] > 0, "the client sent at Initial and Handshake")
+    assert(ss.sent[0] > 0 && ss.sent[2] > 0 && ss.sent[3] > 0, "the server sent at Initial, Handshake and Application")
+    assert_eq(cs.sent[1], 0)
+    assert_eq(cs.sent[3], 0)
+
+    // Each end received the other's parameters, once, byte for byte.
+    assert_eq(cs.params.len(), 1)
+    assert_eq(ss.params.len(), 1)
+    assert(cs.params[0].view() == server_params()[0..<6], "the client got the server's parameters")
+    assert(ss.params[0].view() == client_params()[0..<4], "the server got the client's parameters")
+
+    assert(c.alpn() == Some("hq-interop"), "the client's ALPN")
+    assert(s.alpn() == Some("hq-interop"), "the server's ALPN")
+    assert_eq(cs.alerts.len(), 0)
+    assert_eq(ss.alerts.len(), 0)
+    assert(!c.reused() && !s.reused(), "a first connection resumed something")
+    assert_eq(c.peer_certificates().unwrap().len(), 1)
+end handshake_with
+
+@test
+a_quic_handshake_completes_with_aes_128_gcm() = handshake_with(Suite.Aes128GcmSha256)
+
+@test
+a_quic_handshake_completes_with_aes_256_gcm_and_48_byte_secrets() = handshake_with(Suite.Aes256GcmSha384)
+
+@test
+a_quic_handshake_completes_with_chacha20_poly1305() = handshake_with(Suite.ChaCha20Poly1305Sha256)
+
+@test
+the_suite_is_known_when_the_first_secret_is_handed_out()
+    // QUIC derives packet keys from a secret the moment it has it, with the suite's hash and AEAD,
+    // so the suite has to be right at the first `Secret` rather than only at the end.
+    val sv = quic_tls_server()
+
+    sv.suites([Suite.Aes256GcmSha384]).unwrap()
+
+    val (c, s) = pair(quic_trusting(), sv)
+
+    assert(c.suite() == None, "a suite before anything was negotiated")
+
+    c.advance().unwrap()
+
+    var cs = heard()
+    var ss = heard()
+
+    deliver(c, s, &cs, 4096)
+    s.advance().unwrap()
+
+    // The client's parameters come first, read from its ClientHello; then the secrets.
+    s.poll() match
+        Some(PeerParams(data)) -> assert_eq(data.len(), 4)
+        _ -> assert(false, "the server's first event was not the client's parameters")
+
+    s.poll() match
+        Some(Secret(_, _, secret)) -> assert_eq(secret.len(), 48)
+        _ -> assert(false, "the server's second event was not a secret")
+
+    assert(s.suite() == Some(Suite.Aes256GcmSha384), "the server's suite at its first secret")
+
+@test
+crypto_bytes_handed_over_one_at_a_time_still_complete_the_handshake()
+    // Every record OpenSSL is lent is then a fragment, and every `provide` lands between a lend and
+    // the next -- the case the two queues per level are for.
+    val (c, s) = pair(quic_trusting(), quic_tls_server())
+    var cs = heard()
+    var ss = heard()
+
+    drive(c, s, &cs, &ss, 1).unwrap()
+
+    assert(cs.secrets[7].view() == ss.secrets[6].view(), "the application secrets agree")
+
+@test
+the_secrets_are_the_ones_the_key_log_records()
+    val dir = temp_dir("openssl-keylog").unwrap()
+    val file = s"${dir}/keys.log"
+    val cl = quic_trusting()
+
+    cl.keylog(file).unwrap()
+
+    val (c, s) = pair(cl, quic_tls_server())
+    var cs = heard()
+    var ss = heard()
+
+    drive(c, s, &cs, &ss, 4096).unwrap()
+
+    val log = read_text(file).unwrap()
+
+    remove_dir_all(dir).unwrap()
+
+    // The NSS labels for the four secrets, with the one each is: client handshake is what the client
+    // writes at level 2, and so on.
+    val labels = ["CLIENT_HANDSHAKE_TRAFFIC_SECRET", "SERVER_HANDSHAKE_TRAFFIC_SECRET", "CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0"]
+    val slots = [5, 4, 7, 6]
+
+    for i in 0..<4
+        assert(log.contains(s"${labels[i]} "), s"no ${labels[i]} line")
+        assert(log.contains(s" ${hex(cs.secrets[slots[i]].view())}\n"), s"the ${labels[i]} secret is not the one yielded")
+
+    // One line per secret -- those four and the exporter secret -- each ending in a newline.
+    var lines = 0
+
+    for b in log.bytes
+        if b == u8('\n') then lines += 1
+
+    assert_eq(lines, 5)
+end the_secrets_are_the_ones_the_key_log_records
+
+private hex(bytes: []const u8) -> string
+    val digits = "0123456789abcdef".bytes
+    var out: Buf[u8] = buf()
+
+    for b in bytes
+        out.push(digits[usize(b >> 4)])
+        out.push(digits[usize(b & 15)])
+
+    from_utf8_unchecked(out.view())
+end hex
+
+@test
+a_key_log_with_no_file_and_suites_with_no_suite_are_refused()
+    val cl = client().unwrap()
+
+    assert(cl.keylog("").is_err(), "an empty key-log name")
+    assert(cl.suites([]).is_err(), "an empty suite list")
+
+    val sv = quic_tls_server()
+
+    assert(sv.keylog("").is_err(), "an empty key-log name at the server")
+    assert(sv.suites([]).is_err(), "an empty suite list at the server")
+
+@test
+suites_and_the_key_log_are_settings_sealed_by_the_first_connection()
+    val cl = quic_trusting()
+    val sv = quic_tls_server()
+    val (c, s) = pair(cl, sv)
+
+    assert(cl.suites([Suite.Aes128GcmSha256]).is_err(), "suites after a connection")
+    assert(cl.keylog("/dev/null").is_err(), "a key log after a connection")
+    assert(sv.suites([Suite.Aes128GcmSha256]).is_err(), "server suites after a connection")
+    assert(sv.max_early_data(16384).is_err(), "an early-data limit after a connection")
+
+// A first connection, its session taken from the client once the tickets are in.
+private first_session(cl: &sync Client, sv: &sync Server, early: bool) -> &sync Session
+    val (c, s) = pair(cl, sv)
+
+    if early then s.early_data(true).unwrap()
+
+    var cs = heard()
+    var ss = heard()
+
+    drive(c, s, &cs, &ss, 4096).unwrap()
+
+    c.session().unwrap()
+end first_session
+
+@test
+a_quic_session_is_resumed()
+    val cl = quic_trusting()
+    val sv = quic_tls_server()
+    val kept = first_session(cl, sv, false)
+    val (c, s) = pair(cl, sv)
+
+    c.resume(kept).unwrap()
+
+    var cs = heard()
+    var ss = heard()
+
+    drive(c, s, &cs, &ss, 4096).unwrap()
+
+    assert(c.reused(), "the client did not resume")
+    assert(s.reused(), "the server did not resume")
+    assert(c.early_data_accepted() == None, "early data where none was offered")
+
+@test
+a_session_issued_without_early_data_cannot_carry_it()
+    val cl = quic_trusting()
+    val sv = quic_tls_server()
+    val kept = first_session(cl, sv, false)
+
+    assert_eq(kept.max_early_data(), 0)
+
+    val c = quic_client(cl, "localhost", client_params()[0..<4]).unwrap()
+
+    c.resume(kept).unwrap()
+
+    assert(c.early_data(true).is_err(), "early data on a session issued without it")
+
+@test
+a_client_offers_early_data_only_with_a_session()
+    val c = quic_client(quic_trusting(), "localhost", client_params()[0..<4]).unwrap()
+
+    assert(c.early_data(true).is_err(), "early data with no session")
+    assert(c.early_data(false).is_ok(), "turning early data off")
+
+@test
+early_data_is_refused_once_the_handshake_has_begun()
+    val (c, s) = pair(quic_trusting(), quic_tls_server())
+
+    s.advance().unwrap()
+
+    assert(s.early_data(true).is_err(), "early data after the server began")
+
+    c.advance().unwrap()
+
+    assert(c.early_data(false).is_err(), "early data after the client began")
+
+@test
+zero_rtt_is_accepted()
+    val cl = quic_trusting()
+    val sv = quic_tls_server()
+    val kept = first_session(cl, sv, true)
+
+    // RFC 9001 section 4.6.1: the sentinel, not a byte count.
+    assert_eq(kept.max_early_data(), 0xffffffff)
+
+    val (c, s) = pair(cl, sv)
+
+    c.resume(kept).unwrap()
+    c.early_data(true).unwrap()
+    s.early_data(true).unwrap()
+
+    // The client has an early write secret straight after its ClientHello: 0-RTT packets go out
+    // before anything has come back.
+    c.advance().unwrap()
+
+    var cs = heard()
+    var ss = heard()
+
+    deliver(c, s, &cs, 4096)
+
+    assert_eq(cs.secrets[3].len(), 32)
+
+    drive(c, s, &cs, &ss, 4096).unwrap()
+
+    // The server reads under the secret the client wrote under.
+    assert(ss.secrets[2].view() == cs.secrets[3].view(), "the early secrets differ")
+    assert(c.early_data_accepted() == Some(true), "the client says 0-RTT was not accepted")
+    assert(s.early_data_accepted() == Some(true), "the server says 0-RTT was not accepted")
+    assert(c.reused() && s.reused(), "0-RTT without a resumption")
+    assert_eq(cs.sent[1], 0)
+end zero_rtt_is_accepted
+
+@test
+zero_rtt_is_rejected_by_a_server_that_does_not_allow_it()
+    val cl = quic_trusting()
+    val sv = quic_tls_server()
+    val kept = first_session(cl, sv, true)
+    val (c, s) = pair(cl, sv)
+
+    c.resume(kept).unwrap()
+    c.early_data(true).unwrap()
+
+    var cs = heard()
+    var ss = heard()
+
+    drive(c, s, &cs, &ss, 4096).unwrap()
+
+    // The client wrote early and the server never read early: the handshake completes regardless.
+    assert_eq(cs.secrets[3].len(), 32)
+    assert_eq(ss.secrets[2].len(), 0)
+    assert(c.early_data_accepted() == Some(false), "the client says 0-RTT was not rejected")
+    assert(s.early_data_accepted() == Some(false), "the server says 0-RTT was not rejected")
+end zero_rtt_is_rejected_by_a_server_that_does_not_allow_it
+
+// A client handshake against `sv` that fails at the client; answers the error and the client's log.
+private refused_by_client(cl: &sync Client, host: string) -> (Error, Heard)
+    val c = quic_client(cl, host, client_params()[0..<4]).unwrap()
+    val s = quic_server(quic_tls_server(), server_params()[0..<6]).unwrap()
+    var cs = heard()
+    var ss = heard()
+
+    val e = drive(c, s, &cs, &ss, 4096).unwrap_err()
+
+    (e, cs)
+end refused_by_client
+
+@test
+a_certificate_nobody_trusts_fails_with_an_unknown_ca_alert()
+    val cl = client().unwrap()
+
+    cl.offer(["hq-interop"]).unwrap()
+
+    val (e, cs) = refused_by_client(cl, "localhost")
+
+    val untrusted = e.refusal() match
+        Some(Untrusted) -> true
+        _ -> false
+
+    assert(untrusted, s"refused as ${e.message}")
+    assert_eq(cs.alerts.len(), 1)
+    assert_eq(cs.alerts[0], u8(48))
+
+@test
+a_certificate_for_another_host_fails_with_a_bad_certificate_alert()
+    val (e, cs) = refused_by_client(quic_trusting(), "elsewhere.example")
+
+    val mismatch = e.refusal() match
+        Some(HostMismatch) -> true
+        _ -> false
+
+    assert(mismatch, s"refused as ${e.message}")
+    assert_eq(cs.alerts.len(), 1)
+    assert_eq(cs.alerts[0], u8(42))
+
+@test
+no_common_application_protocol_fails_with_its_alert()
+    val cl = client().unwrap()
+
+    cl.trust(certificate().bytes).unwrap()
+    cl.offer(["h3"]).unwrap()
+
+    val c = quic_client(cl, "localhost", client_params()[0..<4]).unwrap()
+    val s = quic_server(quic_tls_server(), server_params()[0..<6]).unwrap()
+    var cs = heard()
+    var ss = heard()
+
+    assert(drive(c, s, &cs, &ss, 4096).is_err(), "a handshake with no protocol in common")
+
+    // no_application_protocol (RFC 7301 section 3.2), from the server.
+    assert_eq(ss.alerts.len(), 1)
+    assert_eq(ss.alerts[0], u8(120))
+
+@test
+a_quic_connection_keeps_its_contexts_alive()
+    // Both contexts are reachable only through the connections; ASan sees a freed one read.
+    val (c, s) = pair(quic_trusting(), quic_tls_server())
+    var cs = heard()
+    var ss = heard()
+
+    drive(c, s, &cs, &ss, 4096).unwrap()
+
+    assert(c.alpn() == Some("hq-interop"), "the client's ALPN")
+
+@test
+a_connection_dropped_with_secrets_unread_is_freed()
+    // Its unpolled secrets are wiped and freed in `drop`; ASan and the counted heap see a mistake.
+    val (c, s) = pair(quic_trusting(), quic_tls_server())
+
+    c.advance().unwrap()
+
+    var cs = heard()
+
+    deliver(c, s, &cs, 4096)
+    s.advance().unwrap()
+
+@test
+max_early_data_goes_into_a_tls_ticket()
+    val cl = client().unwrap()
+
+    cl.trust(certificate().bytes).unwrap()
+
+    val sv = server(certificate().bytes, key().bytes).unwrap()
+
+    sv.max_early_data(16384).unwrap()
+
+    assert_eq(tls_ticket(cl, sv).max_early_data(), 16384)
+
+@test
+a_tls_ticket_carries_no_early_data_by_default()
+    val cl = client().unwrap()
+
+    cl.trust(certificate().bytes).unwrap()
+
+    assert_eq(tls_ticket(cl, server(certificate().bytes, key().bytes).unwrap()).max_early_data(), 0)
+
+// The session a TLS (not QUIC) connection leaves, read once at the client to take in the tickets.
+private tls_ticket(cl: &sync Client, sv: &sync Server) -> &sync Session
+    val a = connect(cl, "localhost").unwrap()
+    val b = accept(sv).unwrap()
+    var out: [16384]u8
+
+    for round in 0..<8
+        a.handshake().unwrap()
+        move_bytes(a, b, out[0..<16384])
+        b.handshake().unwrap()
+        move_bytes(b, a, out[0..<16384])
+
+    a.receive(out[0..<16384]).unwrap()
+
+    a.session().unwrap()
+end tls_ticket
+
+private move_bytes(from: &Stream, to: &Stream, out: []u8)
+    loop
+        val n = from.outgoing(out)
+
+        if n == 0 then break
+
+        to.incoming(out[0..<n]).unwrap()
+    end loop
+end move_bytes

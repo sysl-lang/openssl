@@ -1,0 +1,496 @@
+// The TLS 1.3 handshake of a QUIC connection (RFC 9001), through OpenSSL 3.5's third-party QUIC
+// TLS interface.
+//
+// **OpenSSL does TLS and nothing of QUIC.** It neither frames nor encrypts a packet: QUIC carries the
+// handshake's bytes in its own CRYPTO frames, one stream per encryption level, and derives its own
+// packet keys from the secrets TLS yields. So a `QuicTls` is a queue in each direction:
+//
+//   1. CRYPTO bytes that arrived at a level go in through `provide`, in order.
+//   2. `advance` drives the handshake as far as it will go.
+//   3. `poll` hands out what that produced, in the order it happened: a secret for a level and a
+//      direction, CRYPTO bytes to send at a level, the peer's transport parameters, an alert.
+//
+// **The order of `poll`'s events is the protocol's order and has to be kept.** A server's flight
+// spans the Initial and Handshake levels with a key change between them, so a `Send` belongs to the
+// level it is tagged with, and a secret has to be installed before the bytes after it are sent.
+//
+// The callbacks only append to queues on the `QuicTls`; nothing is done from inside OpenSSL that a
+// caller could see half of. They find the object through the address OpenSSL hands back to them,
+// which is the object's own.
+
+module sh.sysl.openssl
+
+import sh.sysl.openssl.c
+import sysl.raw.ptr_cast
+import sysl.buf.{Buf, buf}
+import sysl.slices.as_ptr
+import sysl.text.{cstring, from_cstring}
+import sysl.fs.append_bytes
+
+// A TLS 1.3 cipher suite: the AEAD and the hash its secrets are expanded with. These are the three
+// QUIC uses; `TLS_AES_128_CCM_SHA256` is not offered to QUIC by OpenSSL's defaults and is not
+// nameable here.
+enum Suite
+    Aes128GcmSha256
+    Aes256GcmSha384
+    ChaCha20Poly1305Sha256
+end Suite
+
+// The name OpenSSL knows a suite by.
+private suite_name(suite: Suite) -> string
+    suite match
+        Aes128GcmSha256 -> "TLS_AES_128_GCM_SHA256"
+        Aes256GcmSha384 -> "TLS_AES_256_GCM_SHA384"
+        ChaCha20Poly1305Sha256 -> "TLS_CHACHA20_POLY1305_SHA256"
+
+// The suite with this two-byte code (RFC 8446 appendix B.4), if it is one of the three.
+private suite_of_code(code: u16) -> Option[Suite]
+    if code == 0x1301 then return Some(Suite.Aes128GcmSha256)
+    if code == 0x1302 then return Some(Suite.Aes256GcmSha384)
+    if code == 0x1303 then return Some(Suite.ChaCha20Poly1305Sha256)
+
+    None
+end suite_of_code
+
+// Set a context's TLS 1.3 suites, for `Client.suites` and `Server.suites`.
+private[openssl] pin_suites(ctx: *c.SslCtx, suites: []const Suite) -> Result[unit, Error]
+    if suites.len == 0 then return Err(Error(c.SSL_ERROR_SSL, 0, "a suite list needs at least one suite", 0))
+
+    var names: Buf[u8] = buf()
+
+    for i in 0..<suites.len
+        if i > 0 then names.push(u8(':'))
+
+        names.extend(suite_name(suites[i]).bytes)
+
+    names.push(0)
+
+    c.err_clear_error()
+
+    if c.ctx_set_ciphersuites(ctx, as_ptr(names.view())) != 1
+        return Err(fail(c.SSL_ERROR_SSL, "the cipher suites were refused"))
+
+    Ok(())
+end pin_suites
+
+// -- the key log ----------------------------------------------------------------------------------
+
+// Name the key-log file for a context, for `Client.keylog` and `Server.keylog`. `slot` is the
+// object's own field, which outlives every connection made from the context.
+private[openssl] log_keys(ctx: *c.SslCtx, slot: *string, file: string) -> Result[unit, Error]
+    if file.bytes.len == 0 then return Err(Error(c.SSL_ERROR_SSL, 0, "a key log needs a file name", 0))
+
+    *slot = file
+
+    if c.ctx_set_ex_data(ctx, 0, ptr_cast(slot)) != 1
+        return Err(fail(c.SSL_ERROR_SSL, "could not attach the key log to the context"))
+
+    c.ctx_set_keylog_callback(ctx, &key_line)
+
+    Ok(())
+end log_keys
+
+// One NSS key-log line from OpenSSL, appended with its newline in one write, so that lines from
+// connections on several threads do not interleave inside one another.
+private key_line(ssl: *c.Ssl, line: *u8)
+    val slot: *string = ptr_cast(c.ctx_get_ex_data(c.ssl_get_ssl_ctx(ssl), 0))
+
+    if slot == null then return
+
+    from_cstring(line) match
+        Ok(text) ->
+            var whole: Buf[u8] = buf()
+
+            whole.extend(text.bytes)
+            whole.push(u8('\n'))
+
+            // A line that cannot be written is lost: the handshake is not the place to fail it.
+            append_bytes(*slot, whole.view()) match
+                Ok(_) -> ()
+                Err(_) -> ()
+        Err(_) -> ()
+end key_line
+
+// -- QUIC -----------------------------------------------------------------------------------------
+
+// An encryption level: the packet-number space and keys CRYPTO bytes travel under.
+enum Level
+    Initial
+    Early
+    Handshake
+    Application
+end Level
+
+// OpenSSL's protection-level number for a level, which is also its queue's index.
+private index(level: Level) -> usize
+    level match
+        Initial -> 0
+        Early -> 1
+        Handshake -> 2
+        Application -> 3
+
+private level_at(n: usize) -> Level
+    if n == 1 then return Level.Early
+    if n == 2 then return Level.Handshake
+    if n == 3 then return Level.Application
+
+    Level.Initial
+end level_at
+
+// What the handshake produced, in the order it produced it.
+enum TlsEvent
+    // A traffic secret for `level`: the one this end sends under (`write`) or receives under. Its
+    // length is the suite's hash's -- 32 bytes, or 48 for `Aes256GcmSha384`. **The caller wipes it**
+    // once it has derived its keys; one never handed out is wiped when the `QuicTls` goes.
+    Secret(level: Level, write: bool, secret: Buf[u8])
+
+    // CRYPTO bytes to send at `level`, in order after everything sent at that level before.
+    Send(level: Level, data: Buf[u8])
+
+    // The peer's transport parameters, as it encoded them (RFC 9000 section 18), for QUIC to read.
+    PeerParams(data: Buf[u8])
+
+    // The TLS alert this end is failing the handshake with; QUIC sends it as CRYPTO_ERROR 0x100 + code.
+    Alert(code: u8)
+end TlsEvent
+
+// The TLS half of one QUIC connection, at either end.
+//
+// **A box that must stay put**: OpenSSL holds its address and calls back into it. Made only as a
+// `&QuicTls` by `quic_client` and `quic_server`.
+struct QuicTls
+    private ssl: *c.Ssl
+
+    // Held so the context outlives this connection, as a `Stream`'s is.
+    private under: Under
+
+    // The table the callbacks travel in, and this end's transport parameters: OpenSSL keeps a
+    // pointer to the parameters, so they live as long as it does.
+    private table: [7]c.OsslDispatch
+    private params: Buf[u8]
+
+    // CRYPTO bytes the peer sent, per level. **Two queues per level**, because OpenSSL borrows the
+    // bytes it is lent until it releases them: `provide` appends only to `arriving`, and the lending
+    // queue is refilled from it only once everything lent from it has been released, so a `provide`
+    // between two calls can never move storage OpenSSL is reading.
+    private arriving: [4]Buf[u8]
+    private lending: [4]Buf[u8]
+    private lent_from: [4]usize
+
+    // The level a lent record was lent at, and the levels of the newest secrets: OpenSSL sends at
+    // the newest write level and reads at the newest read level.
+    private lent_at: usize
+    private read_level: usize
+    private write_level: usize
+
+    // What the callbacks produced, and how much of it `poll` has handed out.
+    private events: Buf[TlsEvent]
+    private polled: usize
+
+    // The suite's code as it was when the newest secret was yielded, or zero before the first.
+    private code: u16
+
+    // Hand over CRYPTO bytes that arrived at `level`, in stream order with no gaps: QUIC reassembles
+    // the stream first.
+    provide(*self, level: Level, crypto: []const u8)
+        self.arriving[index(level)].extend(crypto)
+
+    // Drive the handshake as far as it will go, then read `poll` until it answers `None`.
+    //
+    // **Keep calling it after `Done`, whenever CRYPTO bytes arrive at the application level**: a
+    // server's session tickets come after the handshake, and only this takes them in.
+    advance(*self) -> Result[Step, Error]
+        c.err_clear_error()
+
+        if c.ssl_is_init_finished(self.ssl) == 1
+            // Post-handshake messages only. QUIC carries no TLS application data, so any is refused.
+            var none: [1]u8
+            val r = c.ssl_read(self.ssl, &none[0], 1)
+
+            if r > 0
+                return Err(Error(c.SSL_ERROR_SSL, 0, "TLS application data arrived over QUIC, which carries none", 0))
+
+            return self.step_of(r) match
+                Ok(_) -> Ok(Step.Done)
+                Err(e) -> Err(e)
+        end if
+
+        val r = c.ssl_do_handshake(self.ssl)
+
+        if r == 1 then return Ok(Step.Done)
+
+        self.step_of(r)
+    end advance
+
+    // The next thing the handshake produced, oldest first, or `None` once all of it has been read.
+    poll(*self) -> Option[TlsEvent]
+        if self.polled == self.events.len()
+            if self.polled > 0
+                self.events.clear()
+                self.polled = 0
+            end if
+
+            return None
+        end if
+
+        val event = self.events[self.polled]
+
+        self.polled += 1
+
+        Some(event)
+    end poll
+
+    // The suite the secrets are for, from the first secret on; `None` before it.
+    suite(self) -> Option[Suite] = suite_of_code(self.code)
+
+    // Allow 0-RTT, before the handshake begins. **A client** offers early data: it needs a session
+    // issued for QUIC early data offered by `resume` first, and is refused without one. **A server**
+    // accepts it, and issues its tickets with the 0xffffffff that lets a client send it next time.
+    // `false` turns it off. Whether it happened is `early_data_accepted` once the handshake is done.
+    early_data(*self, on: bool) -> Result[unit, Error]
+        c.err_clear_error()
+
+        if c.ssl_set_quic_tls_early_data_enabled(self.ssl, if on then 1 else 0) != 1
+            return Err(fail(c.SSL_ERROR_SSL, "early data is set before the handshake begins, and a client needs a session issued for QUIC early data offered first"))
+
+        Ok(())
+    end early_data
+
+    // Whether 0-RTT was accepted (`Some(true)`) or rejected (`Some(false)`), asked of either end once
+    // the handshake has finished; `None` before then and where none was offered. **A rejection is
+    // not a failure**: the handshake goes on, and everything sent at the early level is sent again.
+    early_data_accepted(self) -> Option[bool]
+        if c.ssl_is_init_finished(self.ssl) != 1 then return None
+
+        val state = c.ssl_get_early_data_status(self.ssl)
+
+        if state == c.SSL_EARLY_DATA_ACCEPTED then return Some(true)
+        if state == c.SSL_EARLY_DATA_REJECTED then return Some(false)
+
+        None
+    end early_data_accepted
+
+    // The application protocol ALPN settled on. **QUIC requires one** (RFC 9001 section 8.1), so a
+    // handshake without one fails rather than answering `None` here at the end.
+    alpn(self) -> Option[string] = selected_protocol(self.ssl)
+
+    // The session this connection could be resumed from; see `Stream.session`. A client has one only
+    // once it has `advance`d over the server's tickets.
+    session(self) -> Option[&sync Session] = session_of(self.ssl)
+
+    // Offer a kept session, before the handshake begins; see `Stream.resume`.
+    resume(*self, s: &sync Session) -> Result[unit, Error] = offer_session(self.ssl, s)
+
+    // Whether the handshake resumed a session, at either end; `false` before it has finished.
+    reused(self) -> bool = c.ssl_is_init_finished(self.ssl) == 1 && c.ssl_session_reused(self.ssl) == 1
+
+    // The peer's certificates in DER, leaf first; see `Stream.peer_certificates`.
+    peer_certificates(self) -> Result[Buf[Buf[u8]], Error] = certificates_of(self.ssl)
+
+    // Install the callbacks, this end's transport parameters, and the address they are found by.
+    private wire(*self) -> Result[unit, Error]
+        if c.ssl_set_quic_tls_cbs(self.ssl, &self.table[0], ptr_cast(self)) != 1
+            return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take the QUIC TLS callbacks"))
+
+        val at: *u8 = if self.params.len() == 0 then null else as_ptr(self.params.view())
+
+        if c.ssl_set_quic_tls_transport_params(self.ssl, at, self.params.len()) != 1
+            return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take the transport parameters"))
+
+        Ok(())
+    end wire
+
+    // What a non-positive answer meant: a wait, or the failure, with the certificate verdict.
+    private step_of(*self, r: i32) -> Result[Step, Error]
+        val reason = c.ssl_get_error(self.ssl, r)
+
+        if reason == c.SSL_ERROR_WANT_READ || reason == c.SSL_ERROR_WANT_WRITE then return Ok(Step.Wants)
+
+        Err(fail_checking(self.ssl, reason, "the QUIC TLS handshake failed"))
+    end step_of
+end QuicTls
+
+impl Drop for QuicTls
+    // Secrets nobody polled are wiped here; the rest are the caller's.
+    //
+    // **The session stays resumable.** OpenSSL forgets the session of a TLS connection freed without
+    // a close, since over TCP that may be a truncation attack. QUIC sends no TLS close at all (RFC 9001
+    // section 4.8) and authenticates its own, so the session is marked closed here, or no QUIC
+    // session would ever resume.
+    drop(self)
+        c.ssl_set_shutdown(self.ssl, c.SSL_SENT_SHUTDOWN | c.SSL_RECEIVED_SHUTDOWN)
+
+        for i in self.polled..<self.events.len()
+            self.events[i] match
+                Secret(_, _, secret) ->
+                    // A second name for the same storage, which is what gets wiped.
+                    var held = secret
+
+                    wipe(held.view_mut())
+                _ -> ()
+
+        c.ssl_free(self.ssl)
+    end drop
+
+// The dispatch table: OpenSSL's six callback numbers, each with its function, and the terminator.
+private dispatch() -> [7]c.OsslDispatch =
+    [
+        c.OsslDispatch(c.OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND, ptr_cast(&crypto_send)),
+        c.OsslDispatch(c.OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD, ptr_cast(&crypto_recv_rcd)),
+        c.OsslDispatch(c.OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RELEASE_RCD, ptr_cast(&crypto_release_rcd)),
+        c.OsslDispatch(c.OSSL_FUNC_SSL_QUIC_TLS_YIELD_SECRET, ptr_cast(&yield_secret)),
+        c.OsslDispatch(c.OSSL_FUNC_SSL_QUIC_TLS_GOT_TRANSPORT_PARAMS, ptr_cast(&got_transport_params)),
+        c.OsslDispatch(c.OSSL_FUNC_SSL_QUIC_TLS_ALERT, ptr_cast(&alert)),
+        c.OsslDispatch(0, null),
+    ]
+
+// A fresh `QuicTls` over `ssl`, which it frees from here on whatever happens.
+private quic(ssl: *c.Ssl, under: Under, params: []const u8) -> &QuicTls
+    var kept: Buf[u8] = buf()
+
+    kept.extend(params)
+
+    QuicTls(ssl, under, dispatch(), kept, [buf(), buf(), buf(), buf()], [buf(), buf(), buf(), buf()], [0, 0, 0, 0], 0, 0, 0, buf(), 0, 0)
+end quic
+
+// The TLS of a QUIC client connecting to `host`, sending `params` as its transport parameters.
+//
+// **The host is the SNI and what the certificate is checked against**, as for `connect`. The
+// client's `offer` list is the ALPN it sends, and QUIC requires one. **The first connection seals
+// the context.**
+quic_client(of: &sync Client, host: string, params: []const u8) -> Result[&QuicTls, Error]
+    c.err_clear_error()
+
+    of.gate.seal()
+
+    val ssl = c.ssl_new(of.ctx)
+
+    if ssl == null then return Err(fail(c.SSL_ERROR_SSL, "could not begin a TLS session"))
+
+    val made = quic(ssl, Under.AsClient(of), params)
+    val name = cstring(host)
+
+    if c.ssl_set1_host(ssl, name.ptr) != 1
+        return Err(fail(c.SSL_ERROR_SSL, s"`${host}` is not a host name a certificate could be checked against"))
+
+    c.ssl_ctrl(ssl, c.SSL_CTRL_SET_TLSEXT_HOSTNAME, i64(c.TLSEXT_NAMETYPE_host_name), name.ptr)
+    c.ssl_set_connect_state(ssl)
+
+    made.wire()?
+
+    Ok(made)
+end quic_client
+
+// The TLS of a QUIC server, sending `params` as its transport parameters. **The first connection
+// seals the context.**
+quic_server(of: &sync Server, params: []const u8) -> Result[&QuicTls, Error]
+    c.err_clear_error()
+
+    of.gate.seal()
+
+    val ssl = c.ssl_new(of.ctx)
+
+    if ssl == null then return Err(fail(c.SSL_ERROR_SSL, "could not begin a TLS session"))
+
+    val made = quic(ssl, Under.AsServer(of), params)
+
+    c.ssl_set_accept_state(ssl)
+
+    made.wire()?
+
+    Ok(made)
+end quic_server
+
+// -- the callbacks: each only appends to the `QuicTls` that `arg` is ------------------------------
+
+// A copy of `len` bytes OpenSSL owns.
+private copied(bytes: *u8, len: usize) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    if len > 0 then out.extend(bytes[0..<len])
+
+    out
+end copied
+
+private crypto_send(ssl: *c.Ssl, bytes: *u8, len: usize, consumed: *usize, arg: *u8) -> i32
+    val me: *QuicTls = ptr_cast(arg)
+
+    me.events.push(TlsEvent.Send(level_at(me.write_level), copied(bytes, len)))
+    *consumed = len
+
+    1
+end crypto_send
+
+// Lend everything that has arrived at the read level as one record.
+private crypto_recv_rcd(ssl: *c.Ssl, out: **u8, bytes_read: *usize, arg: *u8) -> i32
+    val me: *QuicTls = ptr_cast(arg)
+    val l = me.read_level
+    val q = me.lending[l]
+
+    if me.lent_from[l] == q.len()
+        q.clear()
+        q.extend(me.arriving[l].view())
+        me.arriving[l].clear()
+        me.lent_from[l] = 0
+    end if
+
+    val n = q.len() - me.lent_from[l]
+
+    me.lent_at = l
+    *out = if n == 0 then null else &q[me.lent_from[l]]
+    *bytes_read = n
+
+    1
+end crypto_recv_rcd
+
+private crypto_release_rcd(ssl: *c.Ssl, bytes_read: usize, arg: *u8) -> i32
+    val me: *QuicTls = ptr_cast(arg)
+
+    if me.lent_from[me.lent_at] + bytes_read > me.lending[me.lent_at].len() then return 0
+
+    me.lent_from[me.lent_at] += bytes_read
+
+    1
+end crypto_release_rcd
+
+private yield_secret(ssl: *c.Ssl, level: u32, direction: i32, secret: *u8, len: usize, arg: *u8) -> i32
+    val me: *QuicTls = ptr_cast(arg)
+
+    if level > 3 then return 0
+
+    var cipher = c.ssl_get_current_cipher(ssl)
+
+    if cipher == null then cipher = c.ssl_get_pending_cipher(ssl)
+
+    if cipher == null
+        val session = c.ssl_get_session(ssl)
+
+        if session != null then cipher = c.session_get0_cipher(session)
+    end if
+
+    if cipher != null then me.code = c.cipher_get_protocol_id(cipher)
+
+    val write = direction == 1
+
+    me.events.push(TlsEvent.Secret(level_at(usize(level)), write, copied(secret, len)))
+
+    if write then me.write_level = usize(level) else me.read_level = usize(level)
+
+    1
+end yield_secret
+
+private got_transport_params(ssl: *c.Ssl, params: *u8, len: usize, arg: *u8) -> i32
+    val me: *QuicTls = ptr_cast(arg)
+
+    me.events.push(TlsEvent.PeerParams(copied(params, len)))
+
+    1
+end got_transport_params
+
+private alert(ssl: *c.Ssl, code: u8, arg: *u8) -> i32
+    val me: *QuicTls = ptr_cast(arg)
+
+    me.events.push(TlsEvent.Alert(code))
+
+    1
+end alert

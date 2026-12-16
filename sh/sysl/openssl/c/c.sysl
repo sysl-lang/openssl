@@ -216,9 +216,10 @@ extern "SSL_CTX_check_private_key" ctx_check_private_key(ctx: *SslCtx) -> i32
 extern "SSL_CTX_set_alpn_protos" ctx_set_alpn_protos(ctx: *SslCtx, protos: *u8, len: u32) -> i32
 
 // **The server side is a callback, because the server chooses.** It is handed the client's list and
-// writes back a pointer into storage that has to outlive the call.
+// writes back a pointer into storage that has to outlive the call -- the storage `arg` leads to, which
+// is what `@keeps` says: the callback may keep what it is handed.
 extern "SSL_CTX_set_alpn_select_cb" ctx_set_alpn_select_cb(ctx: *SslCtx,
-    cb: *extern(*Ssl, **u8, *u8, *u8, u32, *u8) -> i32, arg: *u8)
+    cb: *extern(*Ssl, **u8, *u8, *u8, u32, @keeps *u8) -> i32, arg: *u8)
 
 // What was agreed. **Answers a zero length rather than failing** when nothing was.
 extern "SSL_get0_alpn_selected" ssl_get0_alpn_selected(ssl: *Ssl, data: **u8, len: *u32)

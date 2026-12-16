@@ -288,10 +288,33 @@ private in_use() -> Error =
 @unchecked(Share)
 struct Client
     ctx: *c.SslCtx
-    private gate: Gate
+    private[openssl] gate: Gate
 
     // Whether `present` has given this client a certificate. Written only under the gate's lock.
     private presented: bool
+
+    // The file `keylog` names, read by the key-log callback through the context's application data.
+    // Written only under the gate's lock and before the seal.
+    private keylog_to: string
+
+    // The TLS 1.3 cipher suites this end will use, most preferred first. **OpenSSL's default is all
+    // three**, so this is for pinning one or leaving one out. An empty list is refused: it would
+    // leave nothing to speak.
+    suites(*self, suites: []const Suite) -> Result[unit, Error]
+        val ctx = self.ctx
+
+        self.gate.configure(() -> pin_suites(ctx, suites))
+
+    // Append every secret of every connection made from here to `file`, one line per secret, in the
+    // NSS key-log format that Wireshark reads (the `SSLKEYLOGFILE` convention). **This is for
+    // debugging and nothing else**: anyone with the file can read the traffic. The file is created
+    // if it is missing and opened afresh for each line, and a line that cannot be written is lost
+    // rather than failing the handshake.
+    keylog(*self, file: string) -> Result[unit, Error]
+        val ctx = self.ctx
+        val me = self
+
+        self.gate.configure(() -> log_keys(ctx, &me.keylog_to, file))
 
     // Trust one more certificate authority, on top of the machine's own store.
     //
@@ -471,7 +494,7 @@ client() -> Result[&sync Client, Error]
 
     if ctx == null then return Err(fail(c.SSL_ERROR_SSL, "could not make a TLS context"))
 
-    val made: &sync Client = Client(ctx, gate(), false)
+    val made: &sync Client = Client(ctx, gate(), false, "")
 
     // **A refusal here is not survivable, so it is reported rather than warned about.** A client
     // that could not load the trust store would verify nothing, and a TLS client that verifies
@@ -710,14 +733,7 @@ struct Stream
     // **Readable only once the handshake is done**, since it is settled inside it -- and `None` is
     // an ordinary answer rather than a failure: a client that offered nothing, or a peer that
     // supports no ALPN at all, leaves it unset and the connection is fine.
-    protocol(&self) -> Option[string]
-        var name: *u8 = ptr_cast(0usize)
-        var len: u32 = 0
-
-        c.ssl_get0_alpn_selected(self.ssl, &name, &len)
-
-        if len == 0 then None else Some(from_utf8_unchecked(name[0..<usize(len)]))
-    end protocol
+    protocol(&self) -> Option[string] = selected_protocol(self.ssl)
 
     // The protocol version the two ends settled on, or `None` before the handshake has finished --
     // **`SSL_version` answers something before then, and it is not a negotiated version.**
@@ -778,35 +794,7 @@ struct Stream
     // **An `Error` until the handshake has finished**, as `export_keying_material` is: a client has
     // the server's certificates in hand before it has checked them, and what has not been checked is
     // not handed out. An empty answer always means the peer presented nothing.
-    peer_certificates(&self) -> Result[Buf[Buf[u8]], Error]
-        if c.ssl_is_init_finished(self.ssl) != 1
-            return Err(Error(c.SSL_ERROR_SSL, 0, "the peer's certificates cannot be read before the handshake has finished", 0))
-
-        var out: Buf[Buf[u8]] = buf()
-
-        val leaf = c.ssl_get0_peer_certificate(self.ssl)
-
-        if leaf == null then return Ok(out)
-
-        c.err_clear_error()
-
-        out.push(der(leaf)?)
-
-        val chain = c.ssl_get_peer_cert_chain(self.ssl)
-
-        if chain == null then return Ok(out)
-
-        // **A client's chain starts with the leaf and a server's does not**, so the first is skipped
-        // only where it is the leaf: one rule that holds at both ends.
-        for i in 0..<c.sk_num(chain)
-            val x: *c.X509 = ptr_cast(c.sk_value(chain, i))
-
-            if i == 0 && c.x509_cmp(x, leaf) == 0 then continue
-
-            out.push(der(x)?)
-
-        Ok(out)
-    end peer_certificates
+    peer_certificates(&self) -> Result[Buf[Buf[u8]], Error] = certificates_of(self.ssl)
 
     // The session this connection could be resumed from, or `None` while there is none worth keeping.
     //
@@ -820,21 +808,7 @@ struct Stream
     // **The `Session` may cross threads**: OpenSSL counts its references atomically, and a session
     // does not change once it is resumable, so one connection's session may be offered to a
     // connection on any thread.
-    session(&self) -> Option[&sync Session]
-        val s = c.ssl_get1_session(self.ssl)
-
-        if s == null then return None
-
-        if c.session_is_resumable(s) != 1
-            c.session_free(s)
-
-            return None
-        end if
-
-        val kept: &sync Session = Session(s)
-
-        Some(kept)
-    end session
+    session(&self) -> Option[&sync Session] = session_of(self.ssl)
 
     // Offer a session kept from an earlier connection, so that this handshake may resume it.
     //
@@ -843,20 +817,7 @@ struct Stream
     // the offer is `reused`, once the handshake has finished: a server that has forgotten the
     // session, cannot read its ticket, or calls itself something different (`session_id_context`)
     // answers with a full handshake, which is a slower connection and not a failure.
-    resume(&self, session: &sync Session) -> Result[unit, Error]
-        if c.ssl_is_server(self.ssl) == 1
-            return Err(Error(c.SSL_ERROR_SSL, 0, "a server does not offer a session; a client does", 0))
-
-        if c.ssl_in_before(self.ssl) != 1
-            return Err(Error(c.SSL_ERROR_SSL, 0, "a session is offered before the handshake begins, and this one has begun", 0))
-
-        c.err_clear_error()
-
-        if c.ssl_set_session(self.ssl, session.ptr) != 1
-            return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take that session"))
-
-        Ok(())
-    end resume
+    resume(&self, session: &sync Session) -> Result[unit, Error] = offer_session(self.ssl, session)
 
     // Whether the handshake resumed an earlier session rather than making a new one -- **asked of
     // either end**, and `false` before the handshake has finished.
@@ -909,6 +870,82 @@ private[openssl] enum Under
     AsServer(of: &sync Server)
 end Under
 
+// -- what a `Stream` and a `QuicTls` read of their `SSL` alike --------------------------------------
+
+// The protocol ALPN settled on, or `None`.
+private[openssl] selected_protocol(ssl: *c.Ssl) -> Option[string]
+    var name: *u8 = ptr_cast(0usize)
+    var len: u32 = 0
+
+    c.ssl_get0_alpn_selected(ssl, &name, &len)
+
+    if len == 0 then None else Some(from_utf8_unchecked(name[0..<usize(len)]))
+end selected_protocol
+
+// The peer's certificates in DER, leaf first; see `Stream.peer_certificates`.
+private[openssl] certificates_of(ssl: *c.Ssl) -> Result[Buf[Buf[u8]], Error]
+    if c.ssl_is_init_finished(ssl) != 1
+        return Err(Error(c.SSL_ERROR_SSL, 0, "the peer's certificates cannot be read before the handshake has finished", 0))
+
+    var out: Buf[Buf[u8]] = buf()
+
+    val leaf = c.ssl_get0_peer_certificate(ssl)
+
+    if leaf == null then return Ok(out)
+
+    c.err_clear_error()
+
+    out.push(der(leaf)?)
+
+    val chain = c.ssl_get_peer_cert_chain(ssl)
+
+    if chain == null then return Ok(out)
+
+    // **A client's chain starts with the leaf and a server's does not**, so the first is skipped
+    // only where it is the leaf: one rule that holds at both ends.
+    for i in 0..<c.sk_num(chain)
+        val x: *c.X509 = ptr_cast(c.sk_value(chain, i))
+
+        if i == 0 && c.x509_cmp(x, leaf) == 0 then continue
+
+        out.push(der(x)?)
+
+    Ok(out)
+end certificates_of
+
+// The session worth keeping, or `None`; see `Stream.session`.
+private[openssl] session_of(ssl: *c.Ssl) -> Option[&sync Session]
+    val s = c.ssl_get1_session(ssl)
+
+    if s == null then return None
+
+    if c.session_is_resumable(s) != 1
+        c.session_free(s)
+
+        return None
+    end if
+
+    val kept: &sync Session = Session(s)
+
+    Some(kept)
+end session_of
+
+// Offer a kept session, from a client, before its handshake; see `Stream.resume`.
+private[openssl] offer_session(ssl: *c.Ssl, session: &sync Session) -> Result[unit, Error]
+    if c.ssl_is_server(ssl) == 1
+        return Err(Error(c.SSL_ERROR_SSL, 0, "a server does not offer a session; a client does", 0))
+
+    if c.ssl_in_before(ssl) != 1
+        return Err(Error(c.SSL_ERROR_SSL, 0, "a session is offered before the handshake begins, and this one has begun", 0))
+
+    c.err_clear_error()
+
+    if c.ssl_set_session(ssl, session.ptr) != 1
+        return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take that session"))
+
+    Ok(())
+end offer_session
+
 // A session one connection left behind, which a later connection to the same server may resume.
 //
 // **Held as a `&sync Session`**: OpenSSL counts a session's references atomically, so the handle may
@@ -924,6 +961,11 @@ struct Session
     // Whether offering this session could resume it: `false` once its connection was dropped
     // without a goodbye. **Asked at the moment of asking** -- a server may still have forgotten it.
     resumable(self) -> bool = c.session_is_resumable(self.ptr) == 1
+
+    // How many bytes of early data (0-RTT) the server that issued this session will take with it:
+    // 0 for none, `Server.max_early_data` for a TLS ticket, and 0xffffffff for one issued over QUIC
+    // to a `QuicTls` with `early_data(true)` -- the only value a QUIC client may send early data on.
+    max_early_data(self) -> u32 = c.session_get_max_early_data(self.ptr)
 
 impl Drop for Session
     drop(self) = c.session_free(self.ptr)
@@ -1019,7 +1061,10 @@ end encode
 @unchecked(Share)
 struct Server
     ctx: *c.SslCtx
-    private gate: Gate
+    private[openssl] gate: Gate
+
+    // The file `keylog` names; as a `Client`'s.
+    private keylog_to: string
 
     // The protocol list. **Written only by `offer`, under the gate's lock and before the seal**, and
     // read by the callback only after it.
@@ -1189,6 +1234,35 @@ struct Server
 
             Ok(()))
     end ticket_keys
+
+    // The TLS 1.3 cipher suites this end will use; as a `Client`'s. **The server's order wins.**
+    suites(*self, suites: []const Suite) -> Result[unit, Error]
+        val ctx = self.ctx
+
+        self.gate.configure(() -> pin_suites(ctx, suites))
+
+    // Append every secret to `file` in the NSS key-log format; as a `Client`'s.
+    keylog(*self, file: string) -> Result[unit, Error]
+        val ctx = self.ctx
+        val me = self
+
+        self.gate.configure(() -> log_keys(ctx, &me.keylog_to, file))
+
+    // How many bytes of early data (0-RTT) a client resuming a session this server issues may send:
+    // the number goes into each ticket, and 0, the default, issues tickets that carry none.
+    //
+    // **A QUIC connection does not read this.** QUIC early data has no byte limit, and a `QuicTls`
+    // with `early_data(true)` issues its tickets with the 0xffffffff that RFC 9001 section 4.6.1
+    // requires instead.
+    max_early_data(*self, bytes: u32) -> Result[unit, Error]
+        val ctx = self.ctx
+
+        self.gate.configure(() ->
+            if c.ctx_set_max_early_data(ctx, bytes) != 1
+                return Err(fail(c.SSL_ERROR_SSL, "the early-data limit was refused"))
+
+            Ok(()))
+    end max_early_data
 end Server
 
 // The protocol list a server offers, and a pointer into it taken once. **The callback reads the
@@ -1230,7 +1304,7 @@ private pick(ssl: *c.Ssl, out: **u8, outlen: *u8, offered: *u8, offered_len: u32
             if m == 0 || j + 1 + m > theirs.len then break
 
             if m == n && ours[(i + 1)..<(i + 1 + n)] == theirs[(j + 1)..<(j + 1 + m)]
-                *out = ptr_cast(usize(list) + i + 1)
+                *out = &list[i + 1]
                 *outlen = u8(n)
 
                 return c.SSL_TLSEXT_ERR_OK
@@ -1266,7 +1340,7 @@ server(certificate: []const u8, key: []const u8) -> Result[&sync Server, Error]
 
     if ctx == null then return Err(fail(c.SSL_ERROR_SSL, "could not make a TLS context"))
 
-    val made: &sync Server = Server(ctx, gate(), Alpn(buf(), ptr_cast(0usize), 0), [0; 32], false)
+    val made: &sync Server = Server(ctx, gate(), "", Alpn(buf(), ptr_cast(0usize), 0), [0; 32], false)
 
     credentials(ctx, certificate, key)?
 
