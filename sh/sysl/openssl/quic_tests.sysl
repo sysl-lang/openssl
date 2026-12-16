@@ -228,15 +228,25 @@ the_suite_is_known_when_the_first_secret_is_handed_out()
     deliver(c, s, &cs, 4096)
     s.advance().unwrap()
 
-    // The client's parameters come first, read from its ClientHello; then the secrets.
+    // The client's parameters come first, read from its ClientHello; then, perhaps after some
+    // handshake bytes, the first secret.
     s.poll() match
         Some(PeerParams(data)) -> assert_eq(data.len(), 4)
         _ -> assert(false, "the server's first event was not the client's parameters")
 
-    s.poll() match
-        Some(Secret(_, _, secret)) -> assert_eq(secret.len(), 48)
-        _ -> assert(false, "the server's second event was not a secret")
+    var found = false
 
+    loop
+        s.poll() match
+            Some(Secret(_, _, secret)) ->
+                assert_eq(secret.len(), 48)
+                found = true
+                break
+            Some(_) -> ()
+            None -> break
+    end loop
+
+    assert(found, "the server handed out no secret")
     assert(s.suite() == Some(Suite.Aes256GcmSha384), "the server's suite at its first secret")
 
 @test
@@ -410,7 +420,7 @@ zero_rtt_is_accepted()
 
     deliver(c, s, &cs, 4096)
 
-    assert_eq(cs.secrets[3].len(), 32)
+    assert_eq(cs.secrets[3].len(), secret_len(c.suite().unwrap()))
 
     drive(c, s, &cs, &ss, 4096).unwrap()
 
@@ -421,6 +431,26 @@ zero_rtt_is_accepted()
     assert(c.reused() && s.reused(), "0-RTT without a resumption")
     assert_eq(cs.sent[1], 0)
 end zero_rtt_is_accepted
+
+@test
+the_context_early_data_limit_does_not_change_what_a_quic_ticket_says()
+    val cl = quic_trusting()
+    val sv = quic_tls_server()
+
+    sv.max_early_data(16384).unwrap()
+
+    val kept = first_session(cl, sv, true)
+
+    assert_eq(kept.max_early_data(), 0xffffffff)
+
+@test
+a_quic_server_without_early_data_issues_tickets_that_allow_none_whatever_the_limit()
+    val cl = quic_trusting()
+    val sv = quic_tls_server()
+
+    sv.max_early_data(16384).unwrap()
+
+    assert_eq(first_session(cl, sv, false).max_early_data(), 0)
 
 @test
 zero_rtt_is_rejected_by_a_server_that_does_not_allow_it()
@@ -438,7 +468,7 @@ zero_rtt_is_rejected_by_a_server_that_does_not_allow_it()
     drive(c, s, &cs, &ss, 4096).unwrap()
 
     // The client wrote early and the server never read early: the handshake completes regardless.
-    assert_eq(cs.secrets[3].len(), 32)
+    assert_eq(cs.secrets[3].len(), secret_len(c.suite().unwrap()))
     assert_eq(ss.secrets[2].len(), 0)
     assert(c.early_data_accepted() == Some(false), "the client says 0-RTT was not rejected")
     assert(s.early_data_accepted() == Some(false), "the server says 0-RTT was not rejected")

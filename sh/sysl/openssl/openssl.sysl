@@ -1251,9 +1251,9 @@ struct Server
     // How many bytes of early data (0-RTT) a client resuming a session this server issues may send:
     // the number goes into each ticket, and 0, the default, issues tickets that carry none.
     //
-    // **A QUIC connection does not read this.** QUIC early data has no byte limit, and a `QuicTls`
-    // with `early_data(true)` issues its tickets with the 0xffffffff that RFC 9001 section 4.6.1
-    // requires instead.
+    // **A QUIC connection does not read this.** QUIC early data has no byte limit, so a `QuicTls`
+    // server fixes its own connection's limit (0, or with `early_data(true)` the 0xffffffff that
+    // RFC 9001 section 4.6.1 requires) and the context's value changes nothing there.
     max_early_data(*self, bytes: u32) -> Result[unit, Error]
         val ctx = self.ctx
 

@@ -398,6 +398,11 @@ quic_server(of: &sync Server, params: []const u8) -> Result[&QuicTls, Error]
 
     made.wire()?
 
+    // The context's `max_early_data` is a TLS-over-TCP setting; a QUIC connection takes only 0 or
+    // 0xffffffff, and OpenSSL fails the handshake on any other, so the connection's own is fixed.
+    if c.ssl_set_quic_tls_early_data_enabled(ssl, 0) != 1
+        return Err(fail(c.SSL_ERROR_SSL, "could not turn early data off"))
+
     Ok(made)
 end quic_server
 
