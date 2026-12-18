@@ -292,7 +292,7 @@ struct QuicTls
         if c.ssl_set_quic_tls_cbs(self.ssl, &self.table[0], ptr_cast(self)) != 1
             return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take the QUIC TLS callbacks"))
 
-        val at: *u8 = if self.params.len() == 0 then null else as_ptr(self.params.view())
+        val at: *const u8 = if self.params.len() == 0 then null else as_ptr(self.params.view())
 
         if c.ssl_set_quic_tls_transport_params(self.ssl, at, self.params.len()) != 1
             return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take the transport parameters"))

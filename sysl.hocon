@@ -4,11 +4,11 @@
 // This is the block a consumer writes to reach this package:
 //
 //     dependencies {
-//       openssl { git = "github.com/sysl-lang/openssl", version = "0.7.0" }
+//       openssl { git = "github.com/sysl-lang/openssl", version = "0.7.1" }
 //     }
 //
 // The coordinate is identity rather than a URL, so it carries no `https://`, and the version is the
-// tag `v0.7.0` on this repository.
+// tag `v0.7.1` on this repository.
 //
 // **OpenSSL has to be installed, and so do its headers.** Nothing is vendored: OpenSSL is a very
 // large C project with its own build system, and a package carrying it would be carrying a port.
@@ -22,11 +22,11 @@
 
 package {
   name    = "openssl"
-  version = "0.7.0"
+  version = "0.7.1"
 
   // The compiler this was written against and the only one it is known to build with. Lower it when
   // somebody builds this with an older one — a floor is meant to be a fact rather than a guess.
-  sysl = "0.20.1"
+  sysl = "0.21.0"
 }
 
 // **`posix`, because TLS is only half of what this is for and the other half is a socket.** The

@@ -98,7 +98,7 @@ private deliver(from: &QuicTls, to: &QuicTls, log: *Heard, step: usize)
                     to.provide(level, data.view()[i..<end])
 
                     // A byte at a time, the receiver is driven between pieces.
-                    if step == 1 then to.advance()
+                    if step == 1 then _ = to.advance()
 
                     i = end
             Some(PeerParams(data)) ->

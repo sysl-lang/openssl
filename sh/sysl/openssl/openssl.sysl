@@ -37,7 +37,7 @@ module sh.sysl.openssl
 
 import sh.sysl.openssl.c
 import sysl.text.{cstring, from_cstring, from_utf8_unchecked}
-import sysl.slices.as_ptr
+import sysl.slices.{as_ptr, as_mut_ptr}
 import sysl.raw.ptr_cast
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.sync.{Atomic, SpinLock}
@@ -770,7 +770,7 @@ struct Stream
         c.err_clear_error()
 
         val lab = as_ptr(label.bytes)
-        val ptr = as_ptr(out.view_mut())
+        val ptr = as_mut_ptr(out.view_mut())
 
         val rc = context match
             Some(ctx) -> c.ssl_export_keying_material(self.ssl, ptr, len, lab, label.bytes.len, as_ptr(ctx), ctx.len, 1)
@@ -874,7 +874,7 @@ end Under
 
 // The protocol ALPN settled on, or `None`.
 private[openssl] selected_protocol(ssl: *c.Ssl) -> Option[string]
-    var name: *u8 = ptr_cast(0usize)
+    var name: *const u8 = ptr_cast(0usize)
     var len: u32 = 0
 
     c.ssl_get0_alpn_selected(ssl, &name, &len)
@@ -1022,7 +1022,7 @@ private der(x: *c.X509) -> Result[Buf[u8], Error]
     if len <= 0 then return Err(fail(c.SSL_ERROR_SSL, "the certificate could not be encoded"))
 
     var out = buf_filled(usize(len), u8(0))
-    var at = as_ptr(out.view_mut())
+    var at = as_mut_ptr(out.view_mut())
 
     if c.i2d_x509(x, &at) != len then return Err(fail(c.SSL_ERROR_SSL, "the certificate could not be encoded"))
 
@@ -1229,7 +1229,7 @@ struct Server
         val ctx = self.ctx
 
         self.gate.configure(() ->
-            if c.ctx_ctrl(ctx, c.SSL_CTRL_SET_TLSEXT_TICKET_KEYS, 80, as_ptr(keys)) != 1
+            if c.ctx_ctrl_in(ctx, c.SSL_CTRL_SET_TLSEXT_TICKET_KEYS, 80, as_ptr(keys)) != 1
                 return Err(fail(c.SSL_ERROR_SSL, "the ticket keys were refused"))
 
             Ok(()))
@@ -1269,7 +1269,7 @@ end Server
 // pointer instead of the `Buf`**, so that nothing inside a C callback touches a container.
 private struct Alpn
     protos: Buf[u8]
-    list: *u8
+    list: *const u8
     list_len: usize
 
 // Choose a protocol, from inside the handshake.
@@ -1280,7 +1280,7 @@ private struct Alpn
 //
 // **What is written back must outlive the call**, so it points into the server's own list rather
 // than at anything built here.
-private pick(ssl: *c.Ssl, out: **u8, outlen: *u8, offered: *u8, offered_len: u32, arg: *u8) -> i32
+private pick(ssl: *c.Ssl, out: **const u8, outlen: *u8, offered: *const u8, offered_len: u32, arg: *u8) -> i32
     val sv: *Server = ptr_cast(arg)
     val list = sv.alpn.list
 

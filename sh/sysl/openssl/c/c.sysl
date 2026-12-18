@@ -95,6 +95,10 @@ extern "SSL_CTX_set_default_verify_paths" ctx_set_default_verify_paths(ctx: *Ssl
 // The general setting call every `SSL_CTX_set_*` macro expands to.
 extern "SSL_CTX_ctrl" ctx_ctrl(ctx: *SslCtx, cmd: i32, larg: i64, parg: *u8) -> i64
 
+// The same call for the commands that only READ `parg` (`SSL_CTRL_SET_TLSEXT_TICKET_KEYS`), so a
+// read-only slice is handed over as one.
+extern "SSL_CTX_ctrl" ctx_ctrl_in(ctx: *SslCtx, cmd: i32, larg: i64, parg: *const u8) -> i64
+
 // ## One connection
 
 extern "SSL_new" ssl_new(ctx: *SslCtx) -> *Ssl
@@ -112,11 +116,11 @@ extern "SSL_set_accept_state" ssl_set_accept_state(ssl: *Ssl)
 
 // Check the certificate's names against this host. **Enabling the check is what this call is for**;
 // without it a valid certificate for any host at all would satisfy the verification.
-extern "SSL_set1_host" ssl_set1_host(ssl: *Ssl, host: *u8) -> i32
+extern "SSL_set1_host" ssl_set1_host(ssl: *Ssl, host: *const u8) -> i32
 
 extern "SSL_do_handshake" ssl_do_handshake(ssl: *Ssl) -> i32
 extern "SSL_read" ssl_read(ssl: *Ssl, buf: *u8, num: i32) -> i32
-extern "SSL_write" ssl_write(ssl: *Ssl, buf: *u8, num: i32) -> i32
+extern "SSL_write" ssl_write(ssl: *Ssl, buf: *const u8, num: i32) -> i32
 extern "SSL_shutdown" ssl_shutdown(ssl: *Ssl) -> i32
 
 // What a non-positive answer from the three above meant. **It is not `errno` and not a return
@@ -146,7 +150,7 @@ extern "SSL_version" ssl_version(ssl: *Ssl) -> i32
 // for `label`. **`use_context` is what separates "no context" from "an empty context"**, which derive
 // different bytes under TLS 1.2 and the same under TLS 1.3. Answers 1 on success; 0 or -1 when it cannot (no handshake yet, a label OpenSSL
 // reserves, a length too large).
-extern "SSL_export_keying_material" ssl_export_keying_material(ssl: *Ssl, out: *u8, outlen: usize, label: *u8, llen: usize, context: *u8, contextlen: usize, use_context: i32) -> i32
+extern "SSL_export_keying_material" ssl_export_keying_material(ssl: *Ssl, out: *u8, outlen: usize, label: *const u8, llen: usize, context: *const u8, contextlen: usize, use_context: i32) -> i32
 
 // ## The two memory buffers
 //
@@ -160,7 +164,7 @@ extern "BIO_s_mem" bio_s_mem() -> *BioMethod
 extern "BIO_new" bio_new(method: *BioMethod) -> *Bio
 extern "BIO_free" bio_free(b: *Bio) -> i32
 extern "BIO_read" bio_read(b: *Bio, data: *u8, len: i32) -> i32
-extern "BIO_write" bio_write(b: *Bio, data: *u8, len: i32) -> i32
+extern "BIO_write" bio_write(b: *Bio, data: *const u8, len: i32) -> i32
 extern "BIO_ctrl_pending" bio_ctrl_pending(b: *Bio) -> usize
 
 // ## Errors
@@ -180,7 +184,7 @@ extern "ERR_error_string_n" err_error_string_n(e: u64, buf: *u8, len: usize)
 
 // A read-only buffer dressed as a `BIO`. **Not owned by anything**, so it is freed with `BIO_free`
 // -- unlike the pair handed to `SSL_set_bio`.
-extern "BIO_new_mem_buf" bio_new_mem_buf(buf: *u8, len: i32) -> *Bio
+extern "BIO_new_mem_buf" bio_new_mem_buf(buf: *const u8, len: i32) -> *Bio
 
 // Read one PEM object. **Answers null at the end of the buffer as well as on a bad one**, which is
 // how a chain is read: call until it stops, and ask the error queue which of the two happened.
@@ -213,16 +217,16 @@ extern "SSL_CTX_check_private_key" ctx_check_private_key(ctx: *SslCtx) -> i32
 // trip is spent asking. The wire form is the same both ways: each name is a length byte followed by
 // that many bytes, one after another.
 
-extern "SSL_CTX_set_alpn_protos" ctx_set_alpn_protos(ctx: *SslCtx, protos: *u8, len: u32) -> i32
+extern "SSL_CTX_set_alpn_protos" ctx_set_alpn_protos(ctx: *SslCtx, protos: *const u8, len: u32) -> i32
 
 // **The server side is a callback, because the server chooses.** It is handed the client's list and
 // writes back a pointer into storage that has to outlive the call -- the storage `arg` leads to, which
 // is what `@keeps` says: the callback may keep what it is handed.
 extern "SSL_CTX_set_alpn_select_cb" ctx_set_alpn_select_cb(ctx: *SslCtx,
-    cb: *extern(*Ssl, **u8, *u8, *u8, u32, @keeps *u8) -> i32, arg: *u8)
+    cb: *extern(*Ssl, **const u8, *u8, *const u8, u32, @keeps *u8) -> i32, arg: *u8)
 
 // What was agreed. **Answers a zero length rather than failing** when nothing was.
-extern "SSL_get0_alpn_selected" ssl_get0_alpn_selected(ssl: *Ssl, data: **u8, len: *u32)
+extern "SSL_get0_alpn_selected" ssl_get0_alpn_selected(ssl: *Ssl, data: **const u8, len: *u32)
 
 // ## Choosing a server from the ClientHello
 //
@@ -231,7 +235,7 @@ extern "SSL_get0_alpn_selected" ssl_get0_alpn_selected(ssl: *Ssl, data: **u8, le
 
 extern "SSL_CTX_set_client_hello_cb" ctx_set_client_hello_cb(ctx: *SslCtx,
     cb: *extern(*Ssl, *i32, *u8) -> i32, arg: *u8)
-extern "SSL_client_hello_get0_ext" client_hello_get0_ext(ssl: *Ssl, ty: u32, out: **u8, outlen: *usize) -> i32
+extern "SSL_client_hello_get0_ext" client_hello_get0_ext(ssl: *Ssl, ty: u32, out: **const u8, outlen: *usize) -> i32
 
 // Give a session the certificate and the callbacks of another context. **It moves less than its name
 // says**: the protocol versions and options a session copied when it was made stay as they were, and
@@ -240,7 +244,7 @@ extern "SSL_set_SSL_CTX" ssl_set_ssl_ctx(ssl: *Ssl, ctx: *SslCtx) -> *SslCtx
 extern "SSL_set_options" ssl_set_options(ssl: *Ssl, op: u64) -> u64
 extern "SSL_clear_options" ssl_clear_options(ssl: *Ssl, op: u64) -> u64
 extern "SSL_get_options" ssl_get_options(ssl: *Ssl) -> u64
-extern "SSL_set_session_id_context" ssl_set_session_id_context(ssl: *Ssl, id: *u8, len: u32) -> i32
+extern "SSL_set_session_id_context" ssl_set_session_id_context(ssl: *Ssl, id: *const u8, len: u32) -> i32
 
 // A session's own slots for a caller's pointers. **Index 0 is the one OpenSSL sets aside for the
 // application** (`SSL_set_app_data`), and this package uses it on a session it may pause.
@@ -313,7 +317,7 @@ extern "SSL_is_server" ssl_is_server(ssl: *Ssl) -> i32
 
 // The server's side of resumption: which sessions it remembers (`SSL_CTX_ctrl` with the cache
 // commands below), what it calls itself, and whether it issues stateless tickets at all.
-extern "SSL_CTX_set_session_id_context" ctx_set_session_id_context(ctx: *SslCtx, id: *u8, len: u32) -> i32
+extern "SSL_CTX_set_session_id_context" ctx_set_session_id_context(ctx: *SslCtx, id: *const u8, len: u32) -> i32
 extern "SSL_CTX_set_options" ctx_set_options(ctx: *SslCtx, op: u64) -> u64
 extern "SSL_CTX_clear_options" ctx_clear_options(ctx: *SslCtx, op: u64) -> u64
 extern "SSL_CTX_get_options" ctx_get_options(ctx: *SslCtx) -> u64
@@ -337,10 +341,10 @@ extern "EVP_DigestSignInit" digest_sign_init(ctx: *EvpMdCtx, pctx: **EvpPkeyCtx,
 
 // **One-shot rather than update-and-final**, which is what a token wants: the whole signing input is
 // in hand, and Ed25519 accepts nothing else.
-extern "EVP_DigestVerify" digest_verify(ctx: *EvpMdCtx, sig: *u8, siglen: usize, tbs: *u8, tbslen: usize) -> i32
+extern "EVP_DigestVerify" digest_verify(ctx: *EvpMdCtx, sig: *const u8, siglen: usize, tbs: *const u8, tbslen: usize) -> i32
 
 // **Called twice.** A null `sig` asks how much room the signature needs; the second call fills it.
-extern "EVP_DigestSign" digest_sign(ctx: *EvpMdCtx, sig: *u8, siglen: *usize, tbs: *u8, tbslen: usize) -> i32
+extern "EVP_DigestSign" digest_sign(ctx: *EvpMdCtx, sig: *u8, siglen: *usize, tbs: *const u8, tbslen: usize) -> i32
 
 extern "EVP_PKEY_CTX_set_rsa_padding" pkey_ctx_set_rsa_padding(ctx: *EvpPkeyCtx, mode: i32) -> i32
 extern "EVP_PKEY_CTX_set_rsa_pss_saltlen" pkey_ctx_set_rsa_pss_saltlen(ctx: *EvpPkeyCtx, len: i32) -> i32
@@ -352,21 +356,21 @@ extern "EVP_PKEY_CTX_set_rsa_pss_saltlen" pkey_ctx_set_rsa_pss_saltlen(ctx: *Evp
 //
 // `d2i_AutoPrivateKey` reads PKCS#8 and the traditional RSA and EC forms alike; `d2i_PUBKEY` reads a
 // SubjectPublicKeyInfo and nothing else.
-extern "d2i_AutoPrivateKey" d2i_auto_private_key(a: **EvpPkey, pp: **u8, length: i64) -> *EvpPkey
-extern "d2i_PUBKEY" d2i_pubkey(a: **EvpPkey, pp: **u8, length: i64) -> *EvpPkey
+extern "d2i_AutoPrivateKey" d2i_auto_private_key(a: **EvpPkey, pp: **const u8, length: i64) -> *EvpPkey
+extern "d2i_PUBKEY" d2i_pubkey(a: **EvpPkey, pp: **const u8, length: i64) -> *EvpPkey
 
 // Written into a memory `BIO`, so one way of taking bytes back out serves all four encodings.
 // **A null cipher is an unencrypted PKCS#8 `PrivateKeyInfo`**, and the passphrase arguments after it
 // are then never read.
 extern "i2d_PUBKEY_bio" i2d_pubkey_bio(b: *Bio, pkey: *EvpPkey) -> i32
-extern "i2d_PKCS8PrivateKey_bio" i2d_pkcs8_private_key_bio(b: *Bio, pkey: *EvpPkey, enc: *u8, kstr: *u8, klen: i32, cb: *u8, u: *u8) -> i32
+extern "i2d_PKCS8PrivateKey_bio" i2d_pkcs8_private_key_bio(b: *Bio, pkey: *EvpPkey, enc: *u8, kstr: *const u8, klen: i32, cb: *u8, u: *u8) -> i32
 extern "PEM_write_bio_PUBKEY" pem_write_bio_pubkey(b: *Bio, pkey: *EvpPkey) -> i32
-extern "PEM_write_bio_PKCS8PrivateKey" pem_write_bio_pkcs8_private_key(b: *Bio, pkey: *EvpPkey, enc: *u8, kstr: *u8, klen: i32, cb: *u8, u: *u8) -> i32
+extern "PEM_write_bio_PKCS8PrivateKey" pem_write_bio_pkcs8_private_key(b: *Bio, pkey: *EvpPkey, enc: *u8, kstr: *const u8, klen: i32, cb: *u8, u: *u8) -> i32
 
 // The raw form, which only the Edwards and Montgomery families have. **The engine argument has to
 // be null**: OpenSSL 3 ignores it and OpenSSL 4 says so in the header.
-extern "EVP_PKEY_new_raw_private_key" pkey_new_raw_private_key(ty: i32, e: *u8, key: *u8, len: usize) -> *EvpPkey
-extern "EVP_PKEY_new_raw_public_key" pkey_new_raw_public_key(ty: i32, e: *u8, key: *u8, len: usize) -> *EvpPkey
+extern "EVP_PKEY_new_raw_private_key" pkey_new_raw_private_key(ty: i32, e: *u8, key: *const u8, len: usize) -> *EvpPkey
+extern "EVP_PKEY_new_raw_public_key" pkey_new_raw_public_key(ty: i32, e: *u8, key: *const u8, len: usize) -> *EvpPkey
 
 // **`len` goes in as the room and comes out as what was written.**
 extern "EVP_PKEY_get_raw_private_key" pkey_get_raw_private_key(p: *EvpPkey, out: *u8, len: *usize) -> i32
@@ -381,11 +385,11 @@ extern "EVP_PKEY_get_group_name" pkey_group_name(p: *EvpPkey, name: *u8, name_sz
 //
 // **This `EvpPkeyCtx` is owned**, unlike the one a digest hands back: it came from
 // `EVP_PKEY_CTX_new_from_name` and is freed with `EVP_PKEY_CTX_free`.
-extern "EVP_PKEY_CTX_new_from_name" pkey_ctx_new_from_name(libctx: *u8, name: *u8, propquery: *u8) -> *EvpPkeyCtx
+extern "EVP_PKEY_CTX_new_from_name" pkey_ctx_new_from_name(libctx: *u8, name: *const u8, propquery: *const u8) -> *EvpPkeyCtx
 extern "EVP_PKEY_CTX_free" pkey_ctx_free(ctx: *EvpPkeyCtx)
 extern "EVP_PKEY_keygen_init" pkey_keygen_init(ctx: *EvpPkeyCtx) -> i32
 extern "EVP_PKEY_generate" pkey_generate(ctx: *EvpPkeyCtx, out: **EvpPkey) -> i32
-extern "EVP_PKEY_CTX_set_group_name" pkey_ctx_set_group_name(ctx: *EvpPkeyCtx, name: *u8) -> i32
+extern "EVP_PKEY_CTX_set_group_name" pkey_ctx_set_group_name(ctx: *EvpPkeyCtx, name: *const u8) -> i32
 extern "EVP_PKEY_CTX_set_rsa_keygen_bits" pkey_ctx_set_rsa_keygen_bits(ctx: *EvpPkeyCtx, bits: i32) -> i32
 
 // ## Digests
@@ -398,10 +402,10 @@ extern "EVP_MD_get_size" md_size(md: *EvpMd) -> i32
 
 // All of it in one call. **`size` is an `unsigned int`, not a `size_t`**, here and in
 // `EVP_DigestFinal_ex`.
-extern "EVP_Digest" digest(data: *u8, count: usize, md: *u8, size: *u32, ty: *EvpMd, e: *u8) -> i32
+extern "EVP_Digest" digest(data: *const u8, count: usize, md: *u8, size: *u32, ty: *EvpMd, e: *u8) -> i32
 
 extern "EVP_DigestInit_ex2" digest_init(ctx: *EvpMdCtx, ty: *EvpMd, params: *OsslParam) -> i32
-extern "EVP_DigestUpdate" digest_update(ctx: *EvpMdCtx, data: *u8, count: usize) -> i32
+extern "EVP_DigestUpdate" digest_update(ctx: *EvpMdCtx, data: *const u8, count: usize) -> i32
 extern "EVP_DigestFinal_ex" digest_final(ctx: *EvpMdCtx, md: *u8, size: *u32) -> i32
 
 // ## Parameters
@@ -421,9 +425,12 @@ struct OsslParam
 end OsslParam
 
 // **A `bsize` of zero on the string one means "measure it"**, so the text has to be NUL-terminated.
-extern "OSSL_PARAM_construct_utf8_string" param_utf8_string(key: *u8, buf: *u8, bsize: usize) -> OsslParam
-extern "OSSL_PARAM_construct_octet_string" param_octet_string(key: *u8, buf: *u8, bsize: usize) -> OsslParam
-extern "OSSL_PARAM_construct_int" param_int(key: *u8, buf: *i32) -> OsslParam
+extern "OSSL_PARAM_construct_utf8_string" param_utf8_string(key: *const u8, buf: *u8, bsize: usize) -> OsslParam
+// **The octet-string one takes `buf` as `const`, which the header does not say** (`void *buf`): it is
+// only ever used here to hand OpenSSL bytes to read (a key, a salt, an info), and OpenSSL never writes
+// through a parameter it was given for input.
+extern "OSSL_PARAM_construct_octet_string" param_octet_string(key: *const u8, buf: *const u8, bsize: usize) -> OsslParam
+extern "OSSL_PARAM_construct_int" param_int(key: *const u8, buf: *i32) -> OsslParam
 extern "OSSL_PARAM_construct_end" param_end() -> OsslParam
 
 // ## HMAC
@@ -434,12 +441,12 @@ extern "OSSL_PARAM_construct_end" param_end() -> OsslParam
 opaque struct EvpMac
 opaque struct EvpMacCtx
 
-extern "EVP_MAC_fetch" mac_fetch(libctx: *u8, algorithm: *u8, properties: *u8) -> *EvpMac
+extern "EVP_MAC_fetch" mac_fetch(libctx: *u8, algorithm: *const u8, properties: *const u8) -> *EvpMac
 extern "EVP_MAC_free" mac_free(mac: *EvpMac)
 extern "EVP_MAC_CTX_new" mac_ctx_new(mac: *EvpMac) -> *EvpMacCtx
 extern "EVP_MAC_CTX_free" mac_ctx_free(ctx: *EvpMacCtx)
-extern "EVP_MAC_init" mac_init(ctx: *EvpMacCtx, key: *u8, keylen: usize, params: *OsslParam) -> i32
-extern "EVP_MAC_update" mac_update(ctx: *EvpMacCtx, data: *u8, datalen: usize) -> i32
+extern "EVP_MAC_init" mac_init(ctx: *EvpMacCtx, key: *const u8, keylen: usize, params: *OsslParam) -> i32
+extern "EVP_MAC_update" mac_update(ctx: *EvpMacCtx, data: *const u8, datalen: usize) -> i32
 extern "EVP_MAC_final" mac_final(ctx: *EvpMacCtx, out: *u8, outl: *usize, outsize: usize) -> i32
 
 // ## HKDF
@@ -449,7 +456,7 @@ extern "EVP_MAC_final" mac_final(ctx: *EvpMacCtx, out: *u8, outl: *usize, outsiz
 opaque struct EvpKdf
 opaque struct EvpKdfCtx
 
-extern "EVP_KDF_fetch" kdf_fetch(libctx: *u8, algorithm: *u8, properties: *u8) -> *EvpKdf
+extern "EVP_KDF_fetch" kdf_fetch(libctx: *u8, algorithm: *const u8, properties: *const u8) -> *EvpKdf
 extern "EVP_KDF_free" kdf_free(kdf: *EvpKdf)
 extern "EVP_KDF_CTX_new" kdf_ctx_new(kdf: *EvpKdf) -> *EvpKdfCtx
 extern "EVP_KDF_CTX_free" kdf_ctx_free(ctx: *EvpKdfCtx)
@@ -472,11 +479,11 @@ extern "EVP_CIPHER_CTX_free" cipher_ctx_free(ctx: *EvpCipherCtx)
 extern "EVP_CIPHER_CTX_ctrl" cipher_ctx_ctrl(ctx: *EvpCipherCtx, ty: i32, arg: i32, ptr: *u8) -> i32
 
 // **A null `out` on an update is associated data**: authenticated, and written nowhere.
-extern "EVP_EncryptInit_ex2" encrypt_init(ctx: *EvpCipherCtx, cipher: *EvpCipher, key: *u8, iv: *u8, params: *OsslParam) -> i32
-extern "EVP_EncryptUpdate" encrypt_update(ctx: *EvpCipherCtx, out: *u8, outl: *i32, input: *u8, inl: i32) -> i32
+extern "EVP_EncryptInit_ex2" encrypt_init(ctx: *EvpCipherCtx, cipher: *EvpCipher, key: *const u8, iv: *const u8, params: *OsslParam) -> i32
+extern "EVP_EncryptUpdate" encrypt_update(ctx: *EvpCipherCtx, out: *u8, outl: *i32, input: *const u8, inl: i32) -> i32
 extern "EVP_EncryptFinal_ex" encrypt_final(ctx: *EvpCipherCtx, out: *u8, outl: *i32) -> i32
-extern "EVP_DecryptInit_ex2" decrypt_init(ctx: *EvpCipherCtx, cipher: *EvpCipher, key: *u8, iv: *u8, params: *OsslParam) -> i32
-extern "EVP_DecryptUpdate" decrypt_update(ctx: *EvpCipherCtx, out: *u8, outl: *i32, input: *u8, inl: i32) -> i32
+extern "EVP_DecryptInit_ex2" decrypt_init(ctx: *EvpCipherCtx, cipher: *EvpCipher, key: *const u8, iv: *const u8, params: *OsslParam) -> i32
+extern "EVP_DecryptUpdate" decrypt_update(ctx: *EvpCipherCtx, out: *u8, outl: *i32, input: *const u8, inl: i32) -> i32
 
 // **Where the tag is checked.** Anything but a positive answer is a message that did not
 // authenticate, and what the updates wrote before it is not to be believed.
@@ -502,7 +509,7 @@ extern "RAND_bytes" rand_bytes(buf: *u8, num: i32) -> i32
 // A wipe the optimiser may not remove, and a comparison whose time does not depend on where two
 // buffers first differ.
 extern "OPENSSL_cleanse" cleanse(ptr: *u8, len: usize)
-extern "CRYPTO_memcmp" crypto_memcmp(a: *u8, b: *u8, len: usize) -> i32
+extern "CRYPTO_memcmp" crypto_memcmp(a: *const u8, b: *const u8, len: usize) -> i32
 
 // ## The numbers
 //

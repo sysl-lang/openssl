@@ -124,7 +124,7 @@ end read_protocols
 // One extension of the ClientHello being processed, or `None` where the client did not send it. **The
 // bytes are OpenSSL's and last only as long as the callback.**
 private extension(ssl: *c.Ssl, ty: i32) -> Option[[]const u8]
-    var at: *u8 = ptr_cast(0usize)
+    var at: *const u8 = ptr_cast(0usize)
     var len: usize = 0
 
     if c.client_hello_get0_ext(ssl, u32(ty), &at, &len) != 1 then return None
