@@ -1,0 +1,168 @@
+// What a PEM buffer of several blocks does at each place certificates are read: it is read to its end,
+// or it is refused.
+//
+// Each damaged buffer is made from the same good certificate, so that what is refused is the damage.
+
+module sh.sysl.openssl
+@tests
+
+import sh.sysl.openssl.c
+import sysl.harness.*
+import sysl.text.from_utf8_unchecked
+
+private good() -> string = from_utf8_unchecked(embed("testdata/p256_cert.pem"))
+private key() -> string = from_utf8_unchecked(embed("testdata/p256.pem"))
+private locked_key() -> string = from_utf8_unchecked(embed("testdata/locked_old_secret.pem"))
+
+private begin_line() -> string = "-----BEGIN CERTIFICATE-----\n"
+private end_line() -> string = "-----END CERTIFICATE-----\n"
+
+// The base 64 of the good certificate, its last newline included.
+private body() -> string = good()[begin_line().len..<(good().len - end_line().len)]
+
+private bad_base64() -> string = s"${begin_line()}!!!!${body()[4..]}${end_line()}"
+private bad_der() -> string = s"${begin_line()}AAAA\n${end_line()}"
+private no_end() -> string = s"${begin_line()}${body()}"
+private no_begin() -> string = s"${body()}${end_line()}"
+
+// What each of the four readers says of `pem`, on contexts of their own.
+private said(pem: string) -> [4]Result[unit, Error]
+    val sv = server(good().bytes, key().bytes).unwrap()
+    val named = server(good().bytes, key().bytes).unwrap()
+
+    [client().unwrap().trust(pem.bytes),
+        sv.request_client_certificates(pem.bytes, true),
+        name_authorities(named.ctx, pem.bytes),
+        server(pem.bytes, key().bytes).map((made) -> ())]
+end said
+
+// Refused everywhere, with a message that has `why` in it, and nothing left in OpenSSL's queue.
+private assert_refused(pem: string, why: string)
+    for r in said(pem)
+        r match
+            Ok(_) -> assert(false, s"accepted:\n${pem}")
+            Err(e) -> assert(e.message.contains(why), e.message)
+
+    assert_eq(c.err_get_error(), 0)
+end assert_refused
+
+// Read everywhere, as `count` certificates.
+private assert_read(pem: string, count: usize)
+    assert_eq(certificates(pem.bytes).unwrap().held.len(), count)
+
+    for r in said(pem) do r.unwrap()
+
+    assert_eq(c.err_get_error(), 0)
+end assert_read
+
+// `bad` on its own, and after, before and between good certificates.
+private assert_refused_wherever(bad: string, why: string)
+    assert_refused(bad, why)
+    assert_refused(s"${good()}${bad}", why)
+    assert_refused(s"${bad}${good()}", why)
+    assert_refused(s"${good()}${bad}${good()}", why)
+end assert_refused_wherever
+
+@test
+a_certificate_with_damaged_base_64_is_refused_wherever_it_stands()
+    assert_refused_wherever(bad_base64(), "is damaged")
+
+@test
+a_certificate_that_is_not_der_is_refused_wherever_it_stands()
+    assert_refused_wherever(bad_der(), "is damaged")
+
+@test
+a_certificate_with_no_end_line_is_refused_wherever_it_stands()
+    // Before a good one it is the case OpenSSL answers with the first and never mentions the second.
+    assert_refused_wherever(no_end(), "missing its BEGIN or its END line")
+
+@test
+a_certificate_with_no_begin_line_is_refused_wherever_it_stands()
+    assert_refused_wherever(no_begin(), "missing its BEGIN or its END line")
+
+@test
+a_bundle_cut_off_anywhere_in_its_last_block_is_refused()
+    val whole = s"${good()}${good()}"
+
+    // From inside the BEGIN line, through the body, to inside the END line.
+    for n in [15usize, 27, 28, 60, 200, body().len, body().len + 28, body().len + 40]
+        assert_refused(whole[0..<(good().len + n)], "")
+
+    // Only the last newline may go.
+    assert_read(whole[0..<(whole.len - 1)], 2)
+end a_bundle_cut_off_anywhere_in_its_last_block_is_refused
+
+@test
+two_certificates_run_together_on_one_line_are_refused()
+    // What `cat` makes of a file with no newline at its end.
+    assert_refused(s"${good()[0..<(good().len - 1)]}${good()}", "missing its BEGIN or its END line")
+
+@test
+a_damaged_bundle_trusts_none_of_its_certificates()
+    val cl = client().unwrap()
+    val sv = server(good().bytes, key().bytes).unwrap()
+
+    assert(cl.trust(s"${good()}${bad_der()}".bytes).is_err())
+
+    val a = connect(cl, "localhost").unwrap()
+    val b = accept(sv).unwrap()
+    var room: [8192]u8 = [0; 8192]
+    var refused_it = false
+
+    // The certificate reaches the client within these turns, and it has to turn it down.
+    for _ in 0..<8
+        if a.handshake().is_err()
+            refused_it = true
+            break
+
+        b.incoming(room[0..<a.outgoing(room[..])]).unwrap()
+
+        val _ = b.handshake()
+
+        a.incoming(room[0..<b.outgoing(room[..])]).unwrap()
+    end for
+
+    assert(refused_it, "a certificate from a refused bundle was trusted")
+end a_damaged_bundle_trusts_none_of_its_certificates
+
+@test
+comments_and_blank_lines_are_passed_over()
+    assert_read(s"# Some CA\n==========\n${good()}\nAnother -- CA\n-----\n${good()}# the end", 2)
+    assert_read(s"\n\n${good()}\n\n  \n\n", 1)
+
+@test
+a_file_with_windows_line_ends_is_read()
+    var crlf = ""
+
+    for line in s"${good()}${good()}".split("\n")
+        if line.len > 0 then crlf = s"${crlf}${line}\r\n"
+
+    assert_read(crlf, 2)
+end a_file_with_windows_line_ends_is_read
+
+@test
+a_certificate_and_its_key_may_share_a_file()
+    assert_read(s"${good()}${key()}", 1)
+    assert_read(s"${key()}${good()}", 1)
+    assert_read(s"${good()}${key()}${good()}", 2)
+
+    // The key is not what is being read, so it does not matter that it is locked.
+    assert_read(s"${good()}${locked_key()}", 1)
+
+    // The same file for both halves.
+    val both = s"${good()}${key()}".bytes
+
+    assert(server(both, both).is_ok())
+end a_certificate_and_its_key_may_share_a_file
+
+@test
+a_damaged_block_of_another_kind_is_refused_too()
+    val torn = key()[0..<(key().len - 20)]
+
+    assert_refused(s"${good()}${torn}", "missing its BEGIN or its END line")
+    assert_refused(s"${good()}-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n", "is damaged")
+
+@test
+bytes_with_no_certificate_in_them_say_so()
+    assert_refused("a comment and nothing else\n", "there was no certificate")
+    assert_refused(key(), "there was no certificate")

@@ -170,6 +170,9 @@ extern "BIO_ctrl_pending" bio_ctrl_pending(b: *Bio) -> usize
 // ## Errors
 
 extern "ERR_get_error" err_get_error() -> u64
+
+// The newest error, left where it is.
+extern "ERR_peek_last_error" err_peek_last_error() -> u64
 extern "ERR_clear_error" err_clear_error()
 extern "ERR_error_string_n" err_error_string_n(e: u64, buf: *u8, len: usize)
 
@@ -556,6 +559,9 @@ c const
     X509_V_ERR_IP_ADDRESS_MISMATCH: i64 = "X509_V_ERR_IP_ADDRESS_MISMATCH"
 
 c const
+    // What the PEM readers queue at the end of a buffer: the library and the reason, as one code.
+    PEM_NO_START_LINE: u64 = "ERR_PACK(ERR_LIB_PEM, 0, PEM_R_NO_START_LINE)"
+
     // What `SSL_CTX_add1_chain_cert` expands to, so a chain needs no macro.
     SSL_CTRL_CHAIN_CERT: i32 = "SSL_CTRL_CHAIN_CERT"
 

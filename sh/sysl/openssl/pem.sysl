@@ -1,4 +1,4 @@
-// The PEM readers, which never ask for a passphrase.
+// The PEM readers, which never ask for a passphrase and never take part of a bundle for all of it.
 //
 // Given no passphrase callback, OpenSSL's readers use their own, which prompts on the terminal and
 // waits for somebody to type. Every read here hands them a callback that refuses instead, so all of
@@ -7,7 +7,9 @@
 module sh.sysl.openssl
 
 import sh.sysl.openssl.c
+import sysl.buf.{Buf, buf}
 import sysl.raw.ptr_cast
+import sysl.slices.as_ptr
 
 // What OpenSSL calls when a block it is reading is locked. It notes that in the `bool` at `asked`,
 // and answers that there is no passphrase.
@@ -32,18 +34,96 @@ private locked_with_a_passphrase() -> Error
     refused("those bytes are locked with a passphrase, and this package takes none")
 end locked_with_a_passphrase
 
-// Read the next certificate. `Ok(null)` is the end of the buffer or a block that does not parse, with
-// OpenSSL's reason in its queue; `Err` is a locked block.
-private[openssl] read_certificate(bio: *c.Bio) -> Result[*c.X509, Error]
-    var locked = false
-    val x = c.pem_read_bio_x509(bio, null, &no_passphrase, ptr_cast(&locked))
+// Every certificate of a PEM buffer, in order, and freed with this.
+private[openssl] struct Certificates
+    held: Buf[*c.X509]
 
-    if x == null && locked then return Err(locked_with_a_passphrase())
+impl Drop for Certificates
+    drop(self)
+        for x in self.held.view() do c.x509_free(x)
 
-    Ok(x)
-end read_certificate
+// Read every certificate in `pem`, to its end: at least one, or an `Err`.
+//
+// **A buffer with damage anywhere in it is refused whole**, before a caller has used any of it. The
+// certificates in front of a damaged one would otherwise pass for a shorter bundle, which trusts
+// fewer authorities or presents a chain with a hole.
+//
+// Text outside the blocks is passed over, since files of authorities carry comments. **So is a block
+// of another kind**, so that one file may hold a certificate and its key: such a block has to be
+// whole, and is not otherwise looked at, so a locked key beside a certificate is no error here.
+private[openssl] certificates(pem: []const u8) -> Result[&Certificates, Error]
+    if !every_block_is_whole(pem) then return Err(refused("a PEM block in those bytes is missing its BEGIN or its END line"))
 
-// Read a private key, with the answers `read_certificate` has.
+    c.err_clear_error()
+
+    val bio = c.bio_new_mem_buf(as_ptr(pem), i32(pem.len))
+
+    if bio == null then return Err(fail(c.SSL_ERROR_SSL, "could not read the certificate"))
+
+    val read = read_certificates(bio)
+
+    c.bio_free(bio)
+
+    // The end of the buffer is itself an error in OpenSSL's queue, and a damaged block leaves several.
+    c.err_clear_error()
+
+    read
+end certificates
+
+private read_certificates(bio: *c.Bio) -> Result[&Certificates, Error]
+    val all: &Certificates = Certificates(buf())
+
+    loop
+        var locked = false
+        val x = c.pem_read_bio_x509(bio, null, &no_passphrase, ptr_cast(&locked))
+
+        if x == null
+            if locked then return Err(locked_with_a_passphrase())
+
+            // **Null is the end of the buffer as well as a bad block**, and only "no start line" is the
+            // end: OpenSSL looked for another block and there was none.
+            if c.err_peek_last_error() != c.PEM_NO_START_LINE
+                return Err(fail(c.SSL_ERROR_SSL, "a certificate in those bytes is damaged"))
+
+            if all.held.len() == 0 then return Err(fail(c.SSL_ERROR_SSL, "there was no certificate in those bytes"))
+
+            return Ok(all)
+        end if
+
+        all.held.push(x)
+    end loop
+end read_certificates
+
+// Whether the BEGIN and END lines of `pem` take turns, starting with a BEGIN and finishing with an
+// END.
+//
+// **OpenSSL does not say when they do not.** A block with no BEGIN line is text to it, and one whose
+// END line is missing can take the block after it along: the reader answers the first certificate and
+// goes on past the second. A line is one of the two if it starts as one, so one cut short counts.
+private every_block_is_whole(pem: []const u8) -> bool
+    var at: usize = 0
+    var inside = false
+
+    while at < pem.len
+        val line = pem[at..]
+        val begins = line.starts_with("-----BEGIN ".bytes)
+
+        if begins || line.starts_with("-----END ".bytes)
+            if begins == inside then return false
+
+            inside = begins
+        end if
+
+        at += line.index_of(u8('\n')) match
+            Some(n) -> n + 1
+            None -> line.len
+    end while
+
+    !inside
+end every_block_is_whole
+
+// Read a private key. `Ok(null)` is a buffer with no key that parses, with OpenSSL's reason in its
+// queue; `Err` is a locked one.
 private[openssl] read_private_key(bio: *c.Bio) -> Result[*c.EvpPkey, Error]
     var locked = false
     val key = c.pem_read_bio_private_key(bio, null, &no_passphrase, ptr_cast(&locked))
@@ -53,7 +133,7 @@ private[openssl] read_private_key(bio: *c.Bio) -> Result[*c.EvpPkey, Error]
     Ok(key)
 end read_private_key
 
-// Read a public key, with the answers `read_certificate` has.
+// Read a public key, with the answers `read_private_key` has.
 private[openssl] read_public_key(bio: *c.Bio) -> Result[*c.EvpPkey, Error]
     var locked = false
     val key = c.pem_read_bio_pubkey(bio, null, &no_passphrase, ptr_cast(&locked))

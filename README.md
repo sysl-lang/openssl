@@ -114,6 +114,11 @@ it the filesystem instead would be the same leak wearing a different hat: bytes 
 file, a secret store, an environment variable or a test's own string, and this neither knows nor
 asks. The certificate may be a **chain, leaf first**, which is what a public authority hands out.
 
+**Certificates are read to the end of the bytes or refused**, here and wherever authorities are
+handed over to be trusted: a damaged one, or a block missing its BEGIN or END line, is an `Error` and
+never a shorter chain. Comments between the blocks are passed over, and so is a whole block of another
+kind, so one file may hold a certificate and its key.
+
 **A key that does not go with the certificate is caught here and nowhere else.** Both installs
 succeed on a mismatched pair, and the handshake then fails at the *peer* with a decrypt error that
 says nothing about this end at all.

@@ -320,7 +320,8 @@ struct Client
     //
     // **Additive, and there is deliberately nothing here that lowers the bar.** A private authority,
     // a corporate root, or the self-signed certificate a test stands up are all the same case: more
-    // is trusted, never less. The PEM may hold several, and every one of them is added.
+    // is trusted, never less. The PEM may hold several, and every one of them is added -- or, where
+    // any is damaged or locked, none.
     trust(*self, pem: []const u8) -> Result[unit, Error]
         val ctx = self.ctx
 
@@ -409,86 +410,22 @@ private add_trust(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
 
     if store == null then return Err(fail(c.SSL_ERROR_SSL, "this context has no trust store"))
 
-    val bio = c.bio_new_mem_buf(as_ptr(pem), i32(pem.len))
+    val all = certificates(pem)?
 
-    if bio == null then return Err(fail(c.SSL_ERROR_SSL, "could not read the certificate"))
-
-    var found: usize = 0
-    var trouble: Option[Error] = None
-
-    loop
-        val x = read_certificate(bio) match
-            Ok(x) -> x
-            Err(e) ->
-                trouble = Some(e)
-                break
-
-        if x == null then break
-
-        // **`add_cert` takes a reference of its own**, so the one handed over is still owed a free
-        // -- and a duplicate is refused rather than counted, which is why the answer is read but a
-        // repeat is not an error worth reporting.
-        val rc = c.store_add_cert(store, x)
-
-        c.x509_free(x)
-
-        if rc != 1
-            trouble = Some(fail(c.SSL_ERROR_SSL, "that certificate was refused"))
-            break
-
-        found += 1
-    end loop
-
-    c.bio_free(bio)
-
-    trouble match
-        Some(e) -> return Err(e)
-        None -> ()
-
-    if found == 0 then return Err(fail(c.SSL_ERROR_SSL, "there was no certificate in those bytes"))
-
-    // The end of the buffer is a refusal in OpenSSL's queue, and not one of anything here.
-    c.err_clear_error()
+    // **`add_cert` takes a reference of its own**, so `all` still frees the ones it holds.
+    for x in all.held.view()
+        if c.store_add_cert(store, x) != 1 then return Err(fail(c.SSL_ERROR_SSL, "that certificate was refused"))
 
     Ok(())
 end add_trust
 
-// Name every certificate in `pem` as an authority in a server's certificate request. Read after
-// `add_trust` has taken the same bytes, so they are known to hold certificates.
+// Name every certificate in `pem` as an authority in a server's certificate request.
 private[openssl] name_authorities(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
-    val bio = c.bio_new_mem_buf(as_ptr(pem), i32(pem.len))
+    val all = certificates(pem)?
 
-    if bio == null then return Err(fail(c.SSL_ERROR_SSL, "could not read the certificate"))
-
-    var trouble: Option[Error] = None
-
-    loop
-        val x = read_certificate(bio) match
-            Ok(x) -> x
-            Err(e) ->
-                trouble = Some(e)
-                break
-
-        if x == null then break
-
-        // **The name is copied**, so the certificate is still this loop's to free.
-        val rc = c.ctx_add_client_ca(ctx, x)
-
-        c.x509_free(x)
-
-        if rc != 1
-            trouble = Some(fail(c.SSL_ERROR_SSL, "that authority could not be named"))
-            break
-    end loop
-
-    c.bio_free(bio)
-
-    trouble match
-        Some(e) -> return Err(e)
-        None -> ()
-
-    // The end of the buffer is a refusal in OpenSSL's queue, and not one of anything here.
-    c.err_clear_error()
+    // The name is copied, so nothing of `all` is kept.
+    for x in all.held.view()
+        if c.ctx_add_client_ca(ctx, x) != 1 then return Err(fail(c.SSL_ERROR_SSL, "that authority could not be named"))
 
     Ok(())
 end name_authorities
@@ -1391,50 +1328,20 @@ end credentials
 private install(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
     if pem.len == 0 then return Err(Error(c.SSL_ERROR_SSL, 0, "the certificate is empty", 0))
 
-    val bio = c.bio_new_mem_buf(as_ptr(pem), i32(pem.len))
+    val all = certificates(pem)?
 
-    if bio == null then return Err(fail(c.SSL_ERROR_SSL, "could not read the certificate"))
-
-    var found: usize = 0
-    var trouble: Option[Error] = None
-
-    loop
-        // **Null means the end of the buffer as well as a bad object**, so the count below is what
-        // separates "no certificates at all" from "three of them".
-        val x = read_certificate(bio) match
-            Ok(x) -> x
-            Err(e) ->
-                trouble = Some(e)
-                break
-
-        if x == null then break
+    for i in 0..<all.held.len()
+        val x = all.held[i]
 
         // The first is the leaf this end presents; the rest are the path to it. **`add1` takes a
-        // reference of its own**, as `use_certificate` does, so both are followed by the free.
-        val rc = if found == 0
+        // reference of its own**, as `use_certificate` does, so `all` still frees the ones it holds.
+        val rc = if i == 0
             c.ctx_use_certificate(ctx, x)
         else
             i32(c.ctx_ctrl(ctx, c.SSL_CTRL_CHAIN_CERT, 1, ptr_cast(x)))
 
-        c.x509_free(x)
-
-        if rc != 1
-            trouble = Some(fail(c.SSL_ERROR_SSL, "the certificate was refused"))
-            break
-
-        found += 1
-    end loop
-
-    c.bio_free(bio)
-
-    trouble match
-        Some(e) -> return Err(e)
-        None -> ()
-
-    if found == 0 then return Err(fail(c.SSL_ERROR_SSL, "there was no certificate in those bytes"))
-
-    // The end of the buffer is a refusal in OpenSSL's queue, and not one of the key read next.
-    c.err_clear_error()
+        if rc != 1 then return Err(fail(c.SSL_ERROR_SSL, "the certificate was refused"))
+    end for
 
     Ok(())
 end install
