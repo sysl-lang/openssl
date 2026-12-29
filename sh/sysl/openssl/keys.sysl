@@ -147,9 +147,8 @@ end public_key
 
 // Read a private key from PEM -- a `BEGIN PRIVATE KEY` block.
 //
-// **An encrypted key is refused rather than prompted for.** The passphrase callback is left null,
-// which makes OpenSSL try an empty one and fail, instead of reading a terminal a server has no
-// business touching.
+// **A key locked with a passphrase is refused**, whatever the passphrase is, and the error says that
+// it is locked. Nothing is asked of the terminal, which a server has no business touching.
 private_key(pem: []const u8) -> Result[&PrivateKey, Error]
     read(pem, false) match
         Ok(k) -> Ok(PrivateKey(k))
@@ -165,12 +164,11 @@ private read(pem: []const u8, public: bool) -> Result[*c.EvpPkey, Error]
 
     if bio == null then return Err(fail(c.SSL_ERROR_SSL, "could not read the key"))
 
-    val key = if public
-        c.pem_read_bio_pubkey(bio, null, null, null)
-    else
-        c.pem_read_bio_private_key(bio, null, null, null)
+    val found = if public then read_public_key(bio) else read_private_key(bio)
 
     c.bio_free(bio)
+
+    val key = found?
 
     if key == null then return Err(fail(c.SSL_ERROR_SSL, "there was no key in those bytes"))
 

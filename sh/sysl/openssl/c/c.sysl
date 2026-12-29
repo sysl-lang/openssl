@@ -188,9 +188,17 @@ extern "BIO_new_mem_buf" bio_new_mem_buf(buf: *const u8, len: i32) -> *Bio
 
 // Read one PEM object. **Answers null at the end of the buffer as well as on a bad one**, which is
 // how a chain is read: call until it stops, and ask the error queue which of the two happened.
-extern "PEM_read_bio_X509" pem_read_bio_x509(b: *Bio, x: **X509, cb: *u8, u: *u8) -> *X509
-extern "PEM_read_bio_PrivateKey" pem_read_bio_private_key(b: *Bio, x: **EvpPkey, cb: *u8, u: *u8) -> *EvpPkey
-extern "PEM_read_bio_PUBKEY" pem_read_bio_pubkey(b: *Bio, x: **EvpPkey, cb: *u8, u: *u8) -> *EvpPkey
+//
+// `cb` is asked for the passphrase of a locked block, and is handed the storage to write it to, that
+// storage's size, 0 for reading, and `u`; it answers the passphrase's length, or -1 for none.
+// **A null `cb` with a null `u` prompts on the terminal and waits.** With a null `cb`, a `u` that is
+// not null is itself the passphrase, as a C string.
+extern "PEM_read_bio_X509" pem_read_bio_x509(b: *Bio, x: **X509,
+    cb: *extern(*u8, i32, i32, *u8) -> i32, u: *u8) -> *X509
+extern "PEM_read_bio_PrivateKey" pem_read_bio_private_key(b: *Bio, x: **EvpPkey,
+    cb: *extern(*u8, i32, i32, *u8) -> i32, u: *u8) -> *EvpPkey
+extern "PEM_read_bio_PUBKEY" pem_read_bio_pubkey(b: *Bio, x: **EvpPkey,
+    cb: *extern(*u8, i32, i32, *u8) -> i32, u: *u8) -> *EvpPkey
 
 extern "X509_free" x509_free(x: *X509)
 extern "EVP_PKEY_free" pkey_free(p: *EvpPkey)

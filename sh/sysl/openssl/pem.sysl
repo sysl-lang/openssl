@@ -1,0 +1,64 @@
+// The PEM readers, which never ask for a passphrase.
+//
+// Given no passphrase callback, OpenSSL's readers use their own, which prompts on the terminal and
+// waits for somebody to type. Every read here hands them a callback that refuses instead, so all of
+// this package's PEM is read through these three functions.
+
+module sh.sysl.openssl
+
+import sh.sysl.openssl.c
+import sysl.raw.ptr_cast
+
+// What OpenSSL calls when a block it is reading is locked. It notes that in the `bool` at `asked`,
+// and answers that there is no passphrase.
+//
+// **-1 rather than an empty passphrase**, whether that is a length of zero here or a pointer to an
+// empty string in the callback's place: a block locked with the empty passphrase would open under
+// either. A locked block is refused whatever its passphrase is, so that what a caller sees depends on
+// the block being locked and not on how well.
+private no_passphrase(out: *u8, size: i32, writing: i32, asked: *u8) -> i32
+    val locked: *bool = ptr_cast(asked)
+
+    *locked = true
+
+    -1
+end no_passphrase
+
+// The refusal of a locked block. What OpenSSL queued on the way out says less than this does, so it
+// is dropped.
+private locked_with_a_passphrase() -> Error
+    c.err_clear_error()
+
+    refused("those bytes are locked with a passphrase, and this package takes none")
+end locked_with_a_passphrase
+
+// Read the next certificate. `Ok(null)` is the end of the buffer or a block that does not parse, with
+// OpenSSL's reason in its queue; `Err` is a locked block.
+private[openssl] read_certificate(bio: *c.Bio) -> Result[*c.X509, Error]
+    var locked = false
+    val x = c.pem_read_bio_x509(bio, null, &no_passphrase, ptr_cast(&locked))
+
+    if x == null && locked then return Err(locked_with_a_passphrase())
+
+    Ok(x)
+end read_certificate
+
+// Read a private key, with the answers `read_certificate` has.
+private[openssl] read_private_key(bio: *c.Bio) -> Result[*c.EvpPkey, Error]
+    var locked = false
+    val key = c.pem_read_bio_private_key(bio, null, &no_passphrase, ptr_cast(&locked))
+
+    if key == null && locked then return Err(locked_with_a_passphrase())
+
+    Ok(key)
+end read_private_key
+
+// Read a public key, with the answers `read_certificate` has.
+private[openssl] read_public_key(bio: *c.Bio) -> Result[*c.EvpPkey, Error]
+    var locked = false
+    val key = c.pem_read_bio_pubkey(bio, null, &no_passphrase, ptr_cast(&locked))
+
+    if key == null && locked then return Err(locked_with_a_passphrase())
+
+    Ok(key)
+end read_public_key

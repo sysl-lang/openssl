@@ -1,0 +1,199 @@
+// What a block locked with a passphrase does at every PEM reader: it is refused, with an error that
+// says it is locked, and nobody is asked for the passphrase.
+//
+// **None of these can wait on a terminal, whatever the readers do.** OpenSSL prompts through a
+// default "UI method", and each test first puts in one that counts the prompt and fails it. So a
+// reader that would prompt is caught by the count, with a terminal or without one.
+//
+// The keys are one P-256 key and its certificate, in `testdata/`, made with the `openssl` command
+// line. A `secret` file is locked with the passphrase "secret" and an `empty` file with the empty
+// one. No command locks a certificate or a public key, or uses an empty passphrase in the old form, so
+// those have the "Proc-Type" header written by hand over what `openssl enc -aes-128-cbc` makes, with
+// the MD5 of the passphrase and the first eight bytes of the IV as its key.
+
+module sh.sysl.openssl
+@tests
+
+import sh.sysl.openssl.c
+import sysl.harness.*
+import sysl.buf.{Buf, buf}
+import sysl.sync.Atomic
+
+private opaque struct Ui
+private opaque struct UiMethod
+
+private extern "UI_create_method" ui_create_method(name: *const u8) -> *UiMethod
+private extern "UI_method_set_opener" ui_method_set_opener(m: *UiMethod, opener: *extern(*Ui) -> i32) -> i32
+private extern "UI_set_default_method" ui_set_default_method(m: *const UiMethod)
+
+// How many times OpenSSL has gone to ask somebody for a passphrase.
+private var prompts: Atomic[u32] = Atomic(0)
+
+private no_terminal(ui: *Ui) -> i32
+    prompts.add(1)
+
+    0
+end no_terminal
+
+private count_prompts()
+    val m = ui_create_method(c"a test that is not to be asked")
+
+    assert(m != null, "could not make a UI method")
+    assert_eq(ui_method_set_opener(m, &no_terminal), 0)
+    ui_set_default_method(m)
+end count_prompts
+
+private certificate() -> []const u8 = embed("testdata/p256_cert.pem")
+private key() -> []const u8 = embed("testdata/p256.pem")
+
+private locked_keys() -> [4][]const u8 = [
+    embed("testdata/locked_pkcs8_secret.pem"),
+    embed("testdata/locked_pkcs8_empty.pem"),
+    embed("testdata/locked_old_secret.pem"),
+    embed("testdata/locked_old_empty.pem")]
+
+private locked_certificates() -> [2][]const u8 = [
+    embed("testdata/locked_cert_secret.pem"),
+    embed("testdata/locked_cert_empty.pem")]
+
+private after(first: []const u8, second: []const u8) -> Buf[u8]
+    var both: Buf[u8] = buf()
+
+    both.extend(first)
+    both.extend(second)
+    both
+end after
+
+// `r` is the refusal of a locked block: nobody was asked, the message says why, and OpenSSL's queue is
+// empty.
+private assert_locked[T](r: Result[T, Error])
+    assert_eq(prompts.load(), 0)
+
+    r match
+        Ok(_) -> assert(false, "a locked block was accepted")
+        Err(e) ->
+            assert_eq(e.message, "those bytes are locked with a passphrase, and this package takes none")
+            assert_eq(e.code, 0)
+
+    assert_eq(c.err_get_error(), 0)
+end assert_locked
+
+// `r` is a refusal that does not claim a passphrase.
+private assert_not_locked[T](r: Result[T, Error])
+    assert_eq(prompts.load(), 0)
+
+    r match
+        Ok(_) -> assert(false, "bytes that are no key were accepted")
+        Err(e) -> assert(!e.message.contains("locked"), e.message)
+end assert_not_locked
+
+@test
+a_locked_private_key_is_refused()
+    count_prompts()
+
+    for pem in locked_keys() do assert_locked(private_key(pem))
+
+@test
+a_locked_public_key_is_refused()
+    count_prompts()
+
+    assert_locked(public_key(embed("testdata/locked_pub_secret.pem")))
+    assert_locked(public_key(embed("testdata/locked_pub_empty.pem")))
+
+@test
+a_server_refuses_a_locked_key()
+    count_prompts()
+
+    for pem in locked_keys() do assert_locked(server(certificate(), pem))
+
+@test
+a_server_refuses_a_locked_certificate()
+    count_prompts()
+
+    for pem in locked_certificates()
+        assert_locked(server(pem, key()))
+
+        // In the chain, after a leaf that reads.
+        assert_locked(server(after(certificate(), pem).view(), key()))
+
+@test
+a_client_refuses_to_present_a_locked_pair()
+    count_prompts()
+
+    val cl = client().unwrap()
+
+    for pem in locked_keys() do assert_locked(cl.present(certificate(), pem))
+    for pem in locked_certificates() do assert_locked(cl.present(pem, key()))
+
+@test
+a_locked_authority_is_not_trusted()
+    count_prompts()
+
+    val cl = client().unwrap()
+
+    for pem in locked_certificates()
+        assert_locked(cl.trust(pem))
+        assert_locked(cl.trust(after(certificate(), pem).view()))
+
+@test
+a_locked_authority_is_not_asked_for()
+    count_prompts()
+
+    val sv = server(certificate(), key()).unwrap()
+
+    for pem in locked_certificates()
+        assert_locked(sv.request_client_certificates(pem, true))
+        assert_locked(sv.request_client_certificates(after(certificate(), pem).view(), true))
+
+        // The second reader of the same bytes, which the first has already refused above.
+        assert_locked(name_authorities(sv.ctx, pem))
+        assert_locked(name_authorities(sv.ctx, after(certificate(), pem).view()))
+
+@test
+a_locked_key_in_der_is_refused()
+    count_prompts()
+
+    assert(private_key_der(embed("testdata/locked_pkcs8_secret.der")).is_err())
+    assert(private_key_der(embed("testdata/locked_pkcs8_empty.der")).is_err())
+    assert(public_key_der(embed("testdata/locked_pkcs8_secret.der")).is_err())
+    assert_eq(prompts.load(), 0)
+
+@test
+the_same_key_and_certificate_unlocked_are_read_everywhere()
+    count_prompts()
+
+    val held = private_key(key()).unwrap().public_key().unwrap()
+    val given = public_key(embed("testdata/p256_pub.pem")).unwrap()
+
+    assert(held.der().unwrap() == given.der().unwrap(), "the two halves are of different keys")
+
+    val sv = server(certificate(), key()).unwrap()
+    val cl = client().unwrap()
+
+    sv.request_client_certificates(certificate(), true).unwrap()
+    cl.trust(certificate()).unwrap()
+    cl.present(certificate(), key()).unwrap()
+
+    assert_eq(c.err_get_error(), 0)
+    assert_eq(prompts.load(), 0)
+end the_same_key_and_certificate_unlocked_are_read_everywhere
+
+@test
+a_key_is_read_past_a_locked_certificate()
+    // What is locked is not what was asked for, and the key after it is not locked.
+    count_prompts()
+
+    assert(private_key(after(embed("testdata/locked_cert_secret.pem"), key()).view()).is_ok())
+    assert_eq(prompts.load(), 0)
+
+@test
+a_malformed_key_is_not_called_locked()
+    count_prompts()
+
+    val nonsense = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n".bytes
+
+    assert_not_locked(private_key(nonsense))
+    assert_not_locked(private_key("not a key".bytes))
+    assert_not_locked(public_key("not a key".bytes))
+    assert_not_locked(server(certificate(), nonsense))
+    assert_not_locked(server("not a certificate".bytes, key()))

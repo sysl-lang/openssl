@@ -602,8 +602,11 @@ JWKS document's `n`/`e` or `x`/`y` rather than from PEM. None is hard; none has 
 
 Among the primitives, deliberately:
 
-- **Encrypted private keys**, read or written. A passphrase prompt is not something a library does,
-  and a passphrase argument has no consumer.
+- **Encrypted private keys**, read or written. A key or a PEM block locked with a passphrase is
+  refused with an ordinary `Error`, whatever the passphrase is, the empty one included. OpenSSL's own
+  prompt on the terminal is never reached: a passphrase prompt is not something a library does, and a
+  passphrase argument has no consumer. Unlock a key before handing it over (`openssl pkey -in
+  locked.pem -out plain.pem`).
 - **Streaming authenticated encryption.** Releasing plaintext before the tag has checked is the
   mistake an AEAD exists to prevent; a message too large for memory wants a chunked construction
   with its own framing, which is a design of its own.

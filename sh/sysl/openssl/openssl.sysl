@@ -417,7 +417,11 @@ private add_trust(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
     var trouble: Option[Error] = None
 
     loop
-        val x = c.pem_read_bio_x509(bio, null, null, null)
+        val x = read_certificate(bio) match
+            Ok(x) -> x
+            Err(e) ->
+                trouble = Some(e)
+                break
 
         if x == null then break
 
@@ -443,34 +447,48 @@ private add_trust(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
 
     if found == 0 then return Err(fail(c.SSL_ERROR_SSL, "there was no certificate in those bytes"))
 
+    // The end of the buffer is a refusal in OpenSSL's queue, and not one of anything here.
+    c.err_clear_error()
+
     Ok(())
 end add_trust
 
 // Name every certificate in `pem` as an authority in a server's certificate request. Read after
 // `add_trust` has taken the same bytes, so they are known to hold certificates.
-private name_authorities(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
+private[openssl] name_authorities(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
     val bio = c.bio_new_mem_buf(as_ptr(pem), i32(pem.len))
 
     if bio == null then return Err(fail(c.SSL_ERROR_SSL, "could not read the certificate"))
 
-    var named = true
+    var trouble: Option[Error] = None
 
     loop
-        val x = c.pem_read_bio_x509(bio, null, null, null)
+        val x = read_certificate(bio) match
+            Ok(x) -> x
+            Err(e) ->
+                trouble = Some(e)
+                break
 
         if x == null then break
 
         // **The name is copied**, so the certificate is still this loop's to free.
-        named = c.ctx_add_client_ca(ctx, x) == 1
+        val rc = c.ctx_add_client_ca(ctx, x)
 
         c.x509_free(x)
 
-        if !named then break
+        if rc != 1
+            trouble = Some(fail(c.SSL_ERROR_SSL, "that authority could not be named"))
+            break
     end loop
 
     c.bio_free(bio)
 
-    if !named then return Err(fail(c.SSL_ERROR_SSL, "that authority could not be named"))
+    trouble match
+        Some(e) -> return Err(e)
+        None -> ()
+
+    // The end of the buffer is a refusal in OpenSSL's queue, and not one of anything here.
+    c.err_clear_error()
 
     Ok(())
 end name_authorities
@@ -1383,7 +1401,11 @@ private install(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
     loop
         // **Null means the end of the buffer as well as a bad object**, so the count below is what
         // separates "no certificates at all" from "three of them".
-        val x = c.pem_read_bio_x509(bio, null, null, null)
+        val x = read_certificate(bio) match
+            Ok(x) -> x
+            Err(e) ->
+                trouble = Some(e)
+                break
 
         if x == null then break
 
@@ -1411,6 +1433,9 @@ private install(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
 
     if found == 0 then return Err(fail(c.SSL_ERROR_SSL, "there was no certificate in those bytes"))
 
+    // The end of the buffer is a refusal in OpenSSL's queue, and not one of the key read next.
+    c.err_clear_error()
+
     Ok(())
 end install
 
@@ -1422,16 +1447,14 @@ private unlock(ctx: *c.SslCtx, pem: []const u8) -> Result[unit, Error]
 
     if bio == null then return Err(fail(c.SSL_ERROR_SSL, "could not read the private key"))
 
-    // **Null for the passphrase callback means OpenSSL prompts on a terminal**, which a server has
-    // no business doing -- so an encrypted key is refused here rather than hanging a process. The
-    // fourth argument being null is what makes the default callback read an empty passphrase and
-    // fail, instead of asking.
-    val key = c.pem_read_bio_private_key(bio, null, null, null)
+    // A key locked with a passphrase is an error here, never a prompt that would hold up the process.
+    val found = read_private_key(bio)
 
     c.bio_free(bio)
 
-    if key == null
-        return Err(fail(c.SSL_ERROR_SSL, "there was no private key in those bytes, or it is encrypted"))
+    val key = found?
+
+    if key == null then return Err(fail(c.SSL_ERROR_SSL, "there was no private key in those bytes"))
 
     val rc = c.ctx_use_private_key(ctx, key)
 
