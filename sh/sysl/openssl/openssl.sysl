@@ -263,6 +263,22 @@ private[openssl] struct Gate
         self.lock.lock()
         self.sealed.store(1)
         self.lock.unlock()
+    end seal
+
+    // The same where `ready` agrees, and where it does not, its refusal and no seal. **It is asked under
+    // the lock**, so no setter runs between its answer and the seal, and is not asked once sealed.
+    seal_if(*self, ready: () -> Result[unit, Error]) -> Result[unit, Error]
+        if self.sealed.load() != 0 then return Ok(())
+
+        self.lock.lock()
+
+        val answer = ready()
+
+        if answer.is_ok() then self.sealed.store(1)
+
+        self.lock.unlock()
+        answer
+    end seal_if
 end Gate
 
 private gate() -> Gate = Gate(SpinLock(0), Atomic(0))
@@ -297,6 +313,23 @@ struct Client
     // Written only under the gate's lock and before the seal.
     private keylog_to: string
 
+    // The places looked in, where the machine's authorities were in none of them. Set before the client
+    // is handed out, and read only under the gate's lock.
+    private looked: Option[Places]
+
+    // Say that a connection is being made, or why none may be: a client whose machine has no
+    // authorities, and that has been told of none, could only refuse every server. **The store itself is
+    // asked**, so whatever put an authority in it will do, and a `trust` that failed will not. So is
+    // OpenSSL's directory, which it reads at each handshake and may have been filled since. A refusal
+    // leaves the client open to `trust` and another try.
+    private[openssl] begin(*self) -> Result[unit, Error]
+        val me = self
+
+        self.gate.seal_if(() -> me.looked match
+            None -> Ok(())
+            Some(places) -> if has_authorities(me.ctx, places) then Ok(()) else Err(nobody_to_trust(places)))
+    end begin
+
     // The TLS 1.3 cipher suites this end will use, most preferred first. **OpenSSL's default is all
     // three**, so this is for pinning one or leaving one out. An empty list is refused: it would
     // leave nothing to speak.
@@ -321,8 +354,7 @@ struct Client
     // **Additive, and there is deliberately nothing here that lowers the bar.** A private authority,
     // a corporate root, or the self-signed certificate a test stands up are all the same case: more
     // is trusted, never less. The PEM may hold several, and every one of them is added -- or, where
-    // any is damaged or locked, none. On a machine that may have no store, `client_trusting` is the way
-    // to a client.
+    // any is damaged or locked, none. On a machine with no store these are all that is trusted.
     trust(*self, pem: []const u8) -> Result[unit, Error]
         val ctx = self.ctx
 
@@ -440,9 +472,9 @@ end name_authorities
 // answer with no maintenance in it.
 //
 // **It is what `SSL_CERT_FILE` and `SSL_CERT_DIR` name, or OpenSSL's own store, or the system's
-// bundle**, the last only where OpenSSL's own holds nothing -- see `store.sysl`. **A machine with none
-// of them is an `Err`** that names the places looked in: a client made there could only refuse every
-// server. Where the authorities are the program's own, `client_trusting` does not need the machine's.
+// bundle**, the last only where OpenSSL's own holds nothing -- see `store.sysl`. **On a machine with
+// none of them the client is made all the same**, for a program that will `trust` authorities of its
+// own. If it does not, starting a connection is an `Err` that names the places looked in.
 //
 // **TLS 1.2 is the floor.** Everything below it is broken in ways that have names.
 //
@@ -450,29 +482,13 @@ end name_authorities
 // connection pays it every time; a `&sync Client` may be handed to every thread that connects.
 client() -> Result[&sync Client, Error] = client_of(this_machine(), openssl_own)
 
-// A TLS client trusting every certificate in `pem` as well as the machine's store, **on a machine that
-// may have no store**, where it trusts those in `pem` and nobody else.
-//
-// It is `client` and then `trust` everywhere else. An empty `pem`, or a damaged one, is an `Err`.
-client_trusting(pem: []const u8) -> Result[&sync Client, Error] =
-    client_trusting_of(this_machine(), openssl_own, pem)
-
 private[openssl] client_of(places: Places, own: (*c.SslCtx) -> bool) -> Result[&sync Client, Error]
     val made = trusting_nobody()?
 
-    if !trust_machine(made.ctx, places, own)? then return Err(nobody_to_trust(places))
+    if !trust_machine(made.ctx, places, own)? then made.looked = Some(places)
 
     Ok(made)
 end client_of
-
-private[openssl] client_trusting_of(places: Places, own: (*c.SslCtx) -> bool, pem: []const u8) -> Result[&sync Client, Error]
-    val made = trusting_nobody()?
-
-    trust_machine(made.ctx, places, own)?
-    made.trust(pem)?
-
-    Ok(made)
-end client_trusting_of
 
 // Read the store the environment names, or the one compiled into OpenSSL.
 private openssl_own(ctx: *c.SslCtx) -> bool = c.ctx_set_default_verify_paths(ctx) == 1
@@ -485,7 +501,7 @@ private trusting_nobody() -> Result[&sync Client, Error]
 
     if ctx == null then return Err(fail(c.SSL_ERROR_SSL, "could not make a TLS context"))
 
-    val made: &sync Client = Client(ctx, gate(), false, "")
+    val made: &sync Client = Client(ctx, gate(), false, "", None)
 
     // Null is OpenSSL's own decision procedure. A callback here is how a program overrides it, and
     // this package deliberately offers no way to.
@@ -963,10 +979,13 @@ impl Drop for Session
 // any host would satisfy the verification.
 //
 // **The first connection seals the context**: from here on its setters are refused.
+//
+// Where the machine has no certificate authorities and the client was told of none, this is an `Err`
+// that says so and names the places looked in, and the context is not sealed.
 connect(of: &sync Client, host: string) -> Result[&Stream, Error]
     c.err_clear_error()
 
-    of.gate.seal()
+    of.begin()?
 
     val ssl = c.ssl_new(of.ctx)
 

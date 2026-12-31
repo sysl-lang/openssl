@@ -357,11 +357,11 @@ end quic
 //
 // **The host is the SNI and what the certificate is checked against**, as for `connect`. The
 // client's `offer` list is the ALPN it sends, and QUIC requires one. **The first connection seals
-// the context.**
+// the context.** A client with nobody to trust is refused here, as by `connect`.
 quic_client(of: &sync Client, host: string, params: []const u8) -> Result[&QuicTls, Error]
     c.err_clear_error()
 
-    of.gate.seal()
+    of.begin()?
 
     val ssl = c.ssl_new(of.ctx)
 

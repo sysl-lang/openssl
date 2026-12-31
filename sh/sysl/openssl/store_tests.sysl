@@ -17,6 +17,7 @@ import sh.sysl.openssl.c
 import sysl.fs.{make_dir, remove_dir_all, set_permissions, symlink, temp_dir, write_text}
 import sysl.harness.*
 import sysl.text.{cstring, from_utf8_unchecked}
+import sysl.threads.scope
 
 private extern "X509_STORE_load_path" store_load_path(store: *c.X509Store, dir: *const u8) -> i32
 private extern "setenv" c_setenv(name: *const u8, value: *const u8, replace: i32) -> i32
@@ -74,8 +75,17 @@ end own_store
 private client_at(root: string) -> Result[&sync Client, Error] =
     client_of(places(root), (ctx) -> own_store(root, ctx))
 
-private client_trusting_at(root: string, pem: string) -> Result[&sync Client, Error] =
-    client_trusting_of(places(root), (ctx) -> own_store(root, ctx), pem.bytes)
+// Refused before a byte is sent, with every place that was looked in.
+private assert_says_nobody(root: string, e: Error)
+    assert(e.message.contains("no certificate authorities"), e.message)
+
+    for name in ["own.pem", "certs", "one.pem", "two.pem", "three.pem"]
+        assert(e.message.contains(s"${root}/${name}"), e.message)
+
+    for way in ["SSL_CERT_FILE", "SSL_CERT_DIR", "trust"] do assert(e.message.contains(way), e.message)
+
+    assert_eq(e.verify, 0)
+end assert_says_nobody
 
 private pump(from: &Stream, to: &Stream)
     var out: [16384]u8
@@ -272,57 +282,132 @@ a_bundle_that_holds_no_authority_is_passed_over()
     remove_dir_all(root).unwrap()
 
 @test
-a_machine_with_no_authorities_is_an_error_naming_everywhere_looked()
+a_connection_with_nobody_to_trust_is_refused_naming_everywhere_looked()
     val root = machine()
 
     put(root, "two.pem", "this is not a certificate\n")
 
-    val e = client_at(root).unwrap_err()
+    val cl = client_at(root).unwrap()
 
-    assert(e.message.contains("no certificate authorities"), e.message)
+    assert_eq(c.err_get_error(), 0)
+    assert_eq(c.ctx_get_verify_mode(cl.ctx), c.SSL_VERIFY_PEER)
 
-    for name in ["own.pem", "certs", "one.pem", "two.pem", "three.pem"]
-        assert(e.message.contains(s"${root}/${name}"), e.message)
+    // Twice, since a refusal must not let the next one through.
+    for again in 0..<2
+        assert_says_nobody(root, connect(cl, "localhost").unwrap_err())
+        assert_says_nobody(root, quic_client(cl, "localhost", [4, 2, 68, 0]).unwrap_err())
+    end for
 
-    for way in ["SSL_CERT_FILE", "SSL_CERT_DIR", "client_trusting"] do assert(e.message.contains(way), e.message)
-
-    assert_eq(e.verify, 0)
     assert_eq(c.err_get_error(), 0)
     remove_dir_all(root).unwrap()
 
 @test
-a_program_with_authorities_of_its_own_needs_no_store()
+a_client_with_no_store_connects_once_it_is_told_whom_to_trust()
     val root = machine()
+    val right = client_at(root).unwrap()
+    val wrong = client_at(root).unwrap()
+    val over_quic = client_at(root).unwrap()
 
-    assert_accepts(client_trusting_at(root, ca_a()).unwrap())
-    assert_refuses(client_trusting_at(root, ca_b()).unwrap())
-    remove_dir_all(root).unwrap()
+    right.trust(ca_a().bytes).unwrap()
+    assert_accepts(right)
 
-@test
-authorities_of_a_programs_own_are_added_to_the_machines()
-    val root = machine()
+    wrong.trust(ca_b().bytes).unwrap()
+    assert_refuses(wrong)
 
-    put(root, "one.pem", ca_a())
-    assert_accepts(client_trusting_at(root, ca_b()).unwrap())
-
-    put(root, "one.pem", ca_b())
-    assert_accepts(client_trusting_at(root, ca_a()).unwrap())
-
-    // The public one, on this machine.
-    assert_accepts(client_trusting(ca_a().bytes).unwrap())
-    assert_refuses(client_trusting(ca_b().bytes).unwrap())
+    over_quic.trust(ca_a().bytes).unwrap()
+    assert(quic_client(over_quic, "localhost", [4, 2, 68, 0]).is_ok())
 
     remove_dir_all(root).unwrap()
 
 @test
-authorities_of_a_programs_own_that_cannot_be_read_are_an_error()
+a_refused_connection_leaves_the_client_open_to_trust()
+    val root = machine()
+    val cl = client_at(root).unwrap()
+
+    assert(connect(cl, "localhost").is_err())
+    cl.trust(ca_a().bytes).unwrap()
+    assert_accepts(cl)
+
+    // And the one that was not refused sealed it, as ever.
+    assert(cl.trust(ca_b().bytes).is_err())
+    remove_dir_all(root).unwrap()
+
+@test
+authorities_that_could_not_be_read_are_nobody_to_trust()
     val root = machine()
 
-    put(root, "one.pem", ca_a())
+    for text in ["", "this is not a certificate\n", crl(), s"${ca_a()}-----BEGIN CERTIFICATE-----\n"]
+        val cl = client_at(root).unwrap()
 
-    for text in ["", "this is not a certificate\n", s"${ca_a()}-----BEGIN CERTIFICATE-----\n"]
-        assert(client_trusting_at(root, text).is_err(), text)
-        assert(client_trusting(text.bytes).is_err(), text)
+        assert(cl.trust(text.bytes).is_err(), text)
+        assert_says_nobody(root, connect(cl, "localhost").unwrap_err())
+    end for
+
+    remove_dir_all(root).unwrap()
+
+@test
+a_directory_filled_after_the_client_was_made_is_read()
+    val root = machine()
+    val cl = client_at(root).unwrap()
+
+    make_dir(s"${root}/certs").unwrap()
+    put(root, s"certs/${hashed_a}", ca_a())
+    assert_accepts(cl)
+    remove_dir_all(root).unwrap()
+
+// How many of `times` connections were refused for want of anybody to trust.
+private refusals(cl: &sync Client, times: i32) -> i32
+    var n = 0
+
+    for i in 0..<times
+        connect(cl, "localhost") match
+            Err(e) -> if e.message.contains("/three.pem") then n += 1
+            Ok(_) -> ()
+
+    n
+end refusals
+
+@test
+threads_that_share_a_client_with_nobody_to_trust_are_each_refused()
+    val root = machine()
+    val cl = client_at(root).unwrap()
+
+    val refused = scope((s) ->
+        val one = s.spawn(() -> refusals(cl, 300))
+        val two = s.spawn(() -> refusals(cl, 300))
+
+        one.join() + two.join())
+
+    assert_eq(refused, 600)
+    cl.trust(ca_a().bytes).unwrap()
+    assert_accepts(cl)
+    remove_dir_all(root).unwrap()
+
+// Connections started until one is, which is 0, or 1 where none ever was.
+private until_one_starts(cl: &sync Client) -> i32
+    for i in 0..<10000000
+        if connect(cl, "localhost").is_ok() then return 0
+
+    1
+end until_one_starts
+
+@test
+one_thread_may_say_whom_to_trust_while_another_is_connecting()
+    val root = machine()
+
+    for round in 0..<20
+        val cl = client_at(root).unwrap()
+
+        val failed = scope((s) ->
+            val other = s.spawn(() -> until_one_starts(cl))
+            val told = cl.trust(ca_a().bytes)
+            val never = other.join()
+
+            told.unwrap()
+            never)
+
+        assert_eq(failed, 0)
+        assert_accepts(cl)
     end for
 
     remove_dir_all(root).unwrap()

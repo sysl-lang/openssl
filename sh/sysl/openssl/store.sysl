@@ -75,7 +75,7 @@ private[openssl] nobody_to_trust(places: Places) -> Error
 
     for bundle in places.bundles do text = s"${text}, ${bundle}"
 
-    refused(s"${text}. Set SSL_CERT_FILE or SSL_CERT_DIR to where they are, or name them with client_trusting")
+    refused(s"${text}. Set SSL_CERT_FILE or SSL_CERT_DIR to where they are, or give them to trust")
 end nobody_to_trust
 
 // Whether the environment names a store. **Set and empty is set**: OpenSSL reads the empty name, finds
@@ -85,6 +85,13 @@ end nobody_to_trust
 // the rights are `borrowed`, and they are no choice here either.
 private[openssl] somebody_chose(borrowed: bool) -> bool =
     !borrowed && (is_set(told(c.default_cert_file_env())) || is_set(told(c.default_cert_dir_env())))
+
+// Whether `ctx` has anybody to trust by now, in its store or in the directory OpenSSL would look in.
+private[openssl] has_authorities(ctx: *c.SslCtx, places: Places) -> bool
+    val store = c.ctx_get_cert_store(ctx)
+
+    store != null && (holds_any(store) || may_hold_any(places.dir))
+end has_authorities
 
 // Whether any certificate is in `store`.
 private holds_any(store: *c.X509Store) -> bool

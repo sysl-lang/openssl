@@ -113,9 +113,10 @@ The first of these that applies, and only that one:
 The third is for a program with OpenSSL linked into it: the directory its OpenSSL was built with is on
 the machine that built it, and need not be on the one that runs it.
 
-**Where there is none of them, `client()` is an `Error`** that names every place it looked. A program
-that brings its own authorities, in a container with no store say, makes its client with
-`client_trusting(pem)`: that is `client()` and then `trust(pem)`, and needs no store on the machine.
+**Where there is none of them, the client is made and trusts nobody.** A program that brings its own
+authorities, in a container with no store say, hands them to `trust` and connects. One that does not is
+told so when it starts a connection: `connect` and `quic_client` answer an `Error` naming every place
+that was looked in, and the client can still be told whom to `trust` and tried again.
 
 ## A server
 
@@ -543,7 +544,7 @@ sudo pacman -S openssl          # Arch
 
 ## Testing
 
-`sysl test .` — 357 tests, **none of which needs a network.**
+`sysl test .` — 360 tests, **none of which needs a network.**
 
 **The primitives are checked against the documents that define them, not against the `openssl`
 command** — two views of one library agree with each other's mistakes.
