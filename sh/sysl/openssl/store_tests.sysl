@@ -89,7 +89,10 @@ private pump(from: &Stream, to: &Stream)
     end loop
 end pump
 
+// **Asked here so that it is asked of every client these tests make**, wherever its store came from.
 private handshake_with(cl: &sync Client) -> Result[unit, Error]
+    assert_eq(c.ctx_get_verify_mode(cl.ctx), c.SSL_VERIFY_PEER)
+
     val sv = server(leaf().bytes, leaf_key().bytes).unwrap()
     val a = connect(cl, "localhost").unwrap()
     val b = accept(sv).unwrap()
@@ -154,7 +157,7 @@ a_directory_of_files_openssl_never_opens_is_no_store()
 
     // The placeholder a package manager leaves, a certificate under a name that is no hash, and names
     // that are nearly one.
-    for name in [".keepme", "ca_b.pem", "b207fedf", "b207fedf.", "b207fedg.0", "b207fedf.x", "b207fedf0.0"]
+    for name in [".keepme", "ca_b.pem", "b207fedf", "b207fedf.", "b207fedg.0", "b207fedf.x", "b207fedf0.0", "b207fedf00"]
         put(root, s"certs/${name}", ca_b())
 
     assert_accepts(client_at(root).unwrap())

@@ -7,7 +7,7 @@ signatures, digests, HMAC, HKDF and authenticated encryption.
 
 ```
 dependencies {
-  openssl { git = "github.com/sysl-lang/openssl", version = "0.7.2" }
+  openssl { git = "github.com/sysl-lang/openssl", version = "0.7.3" }
 }
 ```
 
@@ -66,9 +66,9 @@ network fault. It cost this package's own first live handshake, and there is a t
 
 ### What it verifies, and what you cannot turn off
 
-- **The machine's certificate store**, via `SSL_CTX_set_default_verify_paths` — Go's answer rather
-  than Node's. A certificate the administrator added is trusted; there is no PEM blob shipped here
-  to go stale.
+- **The machine's certificate store** — Go's answer rather than Node's. A certificate the
+  administrator added is trusted; there is no PEM blob shipped here to go stale. Which store that is,
+  is below.
 - **The host name**, via `SSL_set1_host`. Without it a valid certificate for *any* host would pass.
 - **SNI**, so a shared server knows which certificate to send. GitHub answers nothing without it.
 - **TLS 1.2 as the floor.**
@@ -96,6 +96,26 @@ handshake() match
 `client.trust(pem)` is the one thing that moves, and it moves **upward**: it adds a certificate
 authority to what is already trusted. A private root, a corporate one, or the self-signed
 certificate a test stands up are the same case.
+
+### Which store
+
+The first of these that applies, and only that one:
+
+1. **What `SSL_CERT_FILE` and `SSL_CERT_DIR` name**, where either is set. The choice is kept even when
+   what it names is missing or empty: such a client trusts nobody until it is told whom to `trust`.
+   OpenSSL ignores both in a setuid program, and so does this.
+2. **OpenSSL's own store**, the file and directory compiled into it, where they hold anything. Files in
+   the directory count under their hashed names (`openssl rehash`), since OpenSSL opens no others.
+3. **The system's bundle**, the first of these that holds a certificate: `/etc/ssl/cert.pem` (macOS,
+   FreeBSD, Alpine), `/etc/ssl/certs/ca-certificates.crt` (Debian, Arch), `/etc/pki/tls/certs/ca-bundle.crt`
+   (Fedora), `/etc/ssl/ca-bundle.pem` (openSUSE).
+
+The third is for a program with OpenSSL linked into it: the directory its OpenSSL was built with is on
+the machine that built it, and need not be on the one that runs it.
+
+**Where there is none of them, `client()` is an `Error`** that names every place it looked. A program
+that brings its own authorities, in a container with no store say, makes its client with
+`client_trusting(pem)`: that is `client()` and then `trust(pem)`, and needs no store on the machine.
 
 ## A server
 
@@ -523,7 +543,7 @@ sudo pacman -S openssl          # Arch
 
 ## Testing
 
-`sysl test .` — 313 tests, **none of which needs a network.**
+`sysl test .` — 357 tests, **none of which needs a network.**
 
 **The primitives are checked against the documents that define them, not against the `openssl`
 command** — two views of one library agree with each other's mistakes.
@@ -584,6 +604,10 @@ up **in one process and cross their buffers by hand**: a complete handshake, a s
 certificate refused by a client that does not trust it, a certificate for the wrong host refused,
 three ALPN outcomes, bytes each way and a close-notify — with no socket, no port, and no permission
 to bind one.
+
+The store tests make a machine in a temporary directory, with an authority in its bundle, its own file,
+its own directory or nowhere, and ask with a handshake whom a client there trusts. Each rule above was
+broken on purpose and turned a test red.
 
 The signing tests are checked against **RFC 7515's own worked examples** rather than against
 themselves: Appendix A.2's RSA key and its exact RS256 signature, and Appendix A.3's P-256 key and

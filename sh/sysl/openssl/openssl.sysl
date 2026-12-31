@@ -321,7 +321,8 @@ struct Client
     // **Additive, and there is deliberately nothing here that lowers the bar.** A private authority,
     // a corporate root, or the self-signed certificate a test stands up are all the same case: more
     // is trusted, never less. The PEM may hold several, and every one of them is added -- or, where
-    // any is damaged or locked, none.
+    // any is damaged or locked, none. On a machine that may have no store, `client_trusting` is the way
+    // to a client.
     trust(*self, pem: []const u8) -> Result[unit, Error]
         val ctx = self.ctx
 
