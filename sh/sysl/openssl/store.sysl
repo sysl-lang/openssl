@@ -1,0 +1,146 @@
+// Where a client finds the machine's certificate authorities.
+//
+// **OpenSSL looks in one place, which was compiled into it**, and says it succeeded when that place
+// does not exist. An OpenSSL linked into a program goes where the program goes and its directory does
+// not, so on another machine such a client trusts nobody and refuses every server. The system's own
+// bundle is on that machine all the same, under one of a few names, and this is what finds it.
+//
+// **It only ever stands in for a store that holds nothing.** What `SSL_CERT_FILE` and `SSL_CERT_DIR`
+// name is somebody's choice and is kept even when nothing is there, and a store that holds anything
+// is never added to.
+
+module sh.sysl.openssl
+
+import sh.sysl.openssl.c
+import sysl.env.is_set
+import sysl.fs.{IoError, entry_bytes, exists}
+import sysl.text.{cstring, from_cstring, from_utf8_unchecked}
+
+// The places a machine's authorities may be: the file and the directory OpenSSL was built to read, and
+// the system bundles tried after them, in order.
+private[openssl] struct Places
+    file: string
+    dir: string
+    bundles: []const string
+
+// The places on this machine.
+private[openssl] this_machine() -> Places =
+    Places(told(c.default_cert_file()), told(c.default_cert_dir()), system_bundles())
+
+// The bundle each system keeps. The first that holds a certificate is the one used, and the others are
+// left alone: a system with two of these names has two names for one list.
+private[openssl] system_bundles() -> []const string = [
+    "/etc/ssl/cert.pem",                    // macOS, FreeBSD, Alpine
+    "/etc/ssl/certs/ca-certificates.crt",   // Debian, Ubuntu, Arch, Gentoo
+    "/etc/pki/tls/certs/ca-bundle.crt",     // Fedora, RHEL
+    "/etc/ssl/ca-bundle.pem"                // openSUSE, which has none of the three above
+]
+
+// Fill `ctx`'s store with the machine's authorities. `Ok(false)` is a machine that has none anywhere.
+//
+// `own` is OpenSSL's reading of its own places, a parameter so that a test can give it others.
+private[openssl] trust_machine(ctx: *c.SslCtx, places: Places, own: (*c.SslCtx) -> bool) -> Result[bool, Error]
+    if !own(ctx) then return Err(fail(c.SSL_ERROR_SSL, "could not read this machine's certificate store"))
+
+    val store = c.ctx_get_cert_store(ctx)
+
+    if store == null then return Err(fail(c.SSL_ERROR_SSL, "this context has no trust store"))
+
+    // OpenSSL reads the file at once and a directory only when a certificate is looked up in it, so the
+    // store answers for the first and the second has to be looked at.
+    if somebody_chose(c.issetugid() != 0) || holds_any(store) || may_hold_any(places.dir) then return Ok(true)
+
+    for bundle in places.bundles
+        val name = cstring(bundle)
+
+        // **Asked of the store and not of the call**, which counts a file of revocation lists as a
+        // success. A missing file and one that is not PEM both leave the store as it was.
+        c.store_load_file(store, name.ptr)
+
+        if holds_any(store)
+            c.err_clear_error()
+
+            return Ok(true)
+        end if
+    end for
+
+    c.err_clear_error()
+
+    Ok(false)
+end trust_machine
+
+// The refusal of a machine with no authorities, naming everywhere that was looked.
+private[openssl] nobody_to_trust(places: Places) -> Error
+    var text = s"this machine has no certificate authorities to trust: none in ${places.file}, ${places.dir}"
+
+    for bundle in places.bundles do text = s"${text}, ${bundle}"
+
+    refused(s"${text}. Set SSL_CERT_FILE or SSL_CERT_DIR to where they are, or name them with client_trusting")
+end nobody_to_trust
+
+// Whether the environment names a store. **Set and empty is set**: OpenSSL reads the empty name, finds
+// nothing, and does not go on to its own.
+//
+// **A setuid program's environment belongs to whoever ran it**, so OpenSSL ignores both variables where
+// the rights are `borrowed`, and they are no choice here either.
+private[openssl] somebody_chose(borrowed: bool) -> bool =
+    !borrowed && (is_set(told(c.default_cert_file_env())) || is_set(told(c.default_cert_dir_env())))
+
+// Whether any certificate is in `store`.
+private holds_any(store: *c.X509Store) -> bool
+    val all = c.store_get1_all_certs(store)
+
+    if all == null then return false
+
+    val any = c.sk_num(all) > 0
+
+    // Each was handed over with a reference of its own.
+    loop
+        val x = c.sk_pop(all)
+
+        if x == null then break
+
+        c.x509_free(x)
+    end loop
+
+    c.sk_free(all)
+
+    any
+end holds_any
+
+// Whether OpenSSL could find a certificate in the directory `dir`.
+//
+// **Only a hashed name counts**, because no other is ever opened: a package manager's placeholder file
+// leaves a directory as good as empty. A directory that is there and cannot be listed may hold some, so
+// it is taken to.
+private may_hold_any(dir: string) -> bool
+    entry_bytes(dir) match
+        Ok(names) ->
+            for name in names.view()
+                if is_hashed(name) && exists(s"${dir}/${from_utf8_unchecked(name)}") then return true
+
+            false
+        Err(NotFound) -> false
+        Err(NotADirectory) -> false
+        Err(_) -> true
+end may_hold_any
+
+// Whether `name` is one OpenSSL looks a certificate up by: eight hexadecimal digits of its subject's
+// hash, a dot, and a number.
+private is_hashed(name: []const u8) -> bool
+    if name.len < 10 || name[8] != u8('.') then return false
+
+    for i in 0..<8
+        if !is_hex(name[i]) then return false
+
+    for b in name[9..]
+        if b < u8('0') || b > u8('9') then return false
+
+    true
+end is_hashed
+
+private is_hex(b: u8) -> bool =
+    (b >= u8('0') && b <= u8('9')) || (b >= u8('a') && b <= u8('f')) || (b >= u8('A') && b <= u8('F'))
+
+// One of OpenSSL's own strings, which are literals in it.
+private told(p: *const u8) -> string = from_cstring(p).unwrap_or("")

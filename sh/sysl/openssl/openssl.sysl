@@ -438,11 +438,46 @@ end name_authorities
 // added is trusted and an expiry the administrator applied is honoured, which for a package is the
 // answer with no maintenance in it.
 //
+// **It is what `SSL_CERT_FILE` and `SSL_CERT_DIR` name, or OpenSSL's own store, or the system's
+// bundle**, the last only where OpenSSL's own holds nothing -- see `store.sysl`. **A machine with none
+// of them is an `Err`** that names the places looked in: a client made there could only refuse every
+// server. Where the authorities are the program's own, `client_trusting` does not need the machine's.
+//
 // **TLS 1.2 is the floor.** Everything below it is broken in ways that have names.
 //
 // **Build one and share it.** Reading the store is most of what a handshake costs, so a context per
 // connection pays it every time; a `&sync Client` may be handed to every thread that connects.
-client() -> Result[&sync Client, Error]
+client() -> Result[&sync Client, Error] = client_of(this_machine(), openssl_own)
+
+// A TLS client trusting every certificate in `pem` as well as the machine's store, **on a machine that
+// may have no store**, where it trusts those in `pem` and nobody else.
+//
+// It is `client` and then `trust` everywhere else. An empty `pem`, or a damaged one, is an `Err`.
+client_trusting(pem: []const u8) -> Result[&sync Client, Error] =
+    client_trusting_of(this_machine(), openssl_own, pem)
+
+private[openssl] client_of(places: Places, own: (*c.SslCtx) -> bool) -> Result[&sync Client, Error]
+    val made = trusting_nobody()?
+
+    if !trust_machine(made.ctx, places, own)? then return Err(nobody_to_trust(places))
+
+    Ok(made)
+end client_of
+
+private[openssl] client_trusting_of(places: Places, own: (*c.SslCtx) -> bool, pem: []const u8) -> Result[&sync Client, Error]
+    val made = trusting_nobody()?
+
+    trust_machine(made.ctx, places, own)?
+    made.trust(pem)?
+
+    Ok(made)
+end client_trusting_of
+
+// Read the store the environment names, or the one compiled into OpenSSL.
+private openssl_own(ctx: *c.SslCtx) -> bool = c.ctx_set_default_verify_paths(ctx) == 1
+
+// A client that checks every server and has nobody to check one against yet.
+private trusting_nobody() -> Result[&sync Client, Error]
     c.err_clear_error()
 
     val ctx = c.ctx_new(c.tls_client_method())
@@ -451,19 +486,13 @@ client() -> Result[&sync Client, Error]
 
     val made: &sync Client = Client(ctx, gate(), false, "")
 
-    // **A refusal here is not survivable, so it is reported rather than warned about.** A client
-    // that could not load the trust store would verify nothing, and a TLS client that verifies
-    // nothing is worse than no TLS client -- it looks secure.
-    if c.ctx_set_default_verify_paths(ctx) != 1
-        return Err(fail(c.SSL_ERROR_SSL, "could not read this machine's certificate store"))
-
     // Null is OpenSSL's own decision procedure. A callback here is how a program overrides it, and
     // this package deliberately offers no way to.
     c.ctx_set_verify(ctx, c.SSL_VERIFY_PEER, null)
     c.ctx_ctrl(ctx, c.SSL_CTRL_SET_MIN_PROTO_VERSION, i64(c.TLS1_2_VERSION), null)
 
     Ok(made)
-end client
+end trusting_nobody
 
 // -- one connection --------------------------------------------------------------------------------
 

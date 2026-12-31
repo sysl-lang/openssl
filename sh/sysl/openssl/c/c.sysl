@@ -88,8 +88,8 @@ extern "SSL_CTX_free" ctx_free(ctx: *SslCtx)
 // decision, and a package that offered that would be offering a way to accept a bad certificate.
 extern "SSL_CTX_set_verify" ctx_set_verify(ctx: *SslCtx, mode: i32, callback: *u8)
 
-// Trust the machine's certificate store -- `/etc/ssl/certs` and its relatives, wherever this build
-// of OpenSSL was told they are. Answers 1 on success.
+// Trust the certificate store this build of OpenSSL was told of, or the one `SSL_CERT_FILE` and
+// `SSL_CERT_DIR` name. **Answers 1 whether or not anything is there.**
 extern "SSL_CTX_set_default_verify_paths" ctx_set_default_verify_paths(ctx: *SslCtx) -> i32
 
 // The general setting call every `SSL_CTX_set_*` macro expands to.
@@ -214,6 +214,24 @@ extern "EVP_PKEY_get_base_id" pkey_base_id(p: *EvpPkey) -> i32
 // **Additive only** -- there is nothing here that lowers the bar, which is deliberate.
 extern "SSL_CTX_get_cert_store" ctx_get_cert_store(ctx: *SslCtx) -> *X509Store
 extern "X509_STORE_add_cert" store_add_cert(store: *X509Store, x: *X509) -> i32
+
+// Add every certificate of a PEM file. Answers how it went, and a file of revocation lists goes well.
+extern "X509_STORE_load_file" store_load_file(store: *X509Store, file: *const u8) -> i32
+
+// Every certificate in the store, **each with a reference the caller owes an `X509_free`**, in a stack
+// the caller frees.
+extern "X509_STORE_get1_all_certs" store_get1_all_certs(store: *X509Store) -> *X509Stack
+extern "OPENSSL_sk_pop" sk_pop(stack: *X509Stack) -> *X509
+extern "OPENSSL_sk_free" sk_free(stack: *X509Stack)
+
+// Where this build of OpenSSL looks for its store, and the variables that say otherwise.
+extern "X509_get_default_cert_file" default_cert_file() -> *const u8
+extern "X509_get_default_cert_dir" default_cert_dir() -> *const u8
+extern "X509_get_default_cert_file_env" default_cert_file_env() -> *const u8
+extern "X509_get_default_cert_dir_env" default_cert_dir_env() -> *const u8
+
+// Whether the program runs with somebody else's rights, where OpenSSL reads no variable.
+extern "OPENSSL_issetugid" issetugid() -> i32
 
 extern "SSL_CTX_use_certificate" ctx_use_certificate(ctx: *SslCtx, x: *X509) -> i32
 extern "SSL_CTX_use_PrivateKey" ctx_use_private_key(ctx: *SslCtx, pkey: *EvpPkey) -> i32

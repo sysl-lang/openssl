@@ -1,0 +1,407 @@
+// Which certificate authorities a client ends up trusting, on machines that differ in where they keep
+// them.
+//
+// **What a client trusts is asked with a handshake**, against a server whose certificate authority `a`
+// signed: it is accepted by a client that found `a` and refused by one that did not. Authority `b`
+// signed nothing here, so a store holding it alone holds something and trusts nobody present.
+//
+// The machine is a directory made for the test. `own_store` reads the two places in it as
+// `SSL_CTX_set_default_verify_paths` reads the two compiled into OpenSSL, which no test can move; the
+// tests that set a variable go through `client()` itself. Each test is a process of its own, so a
+// variable one sets is seen by no other.
+
+module sh.sysl.openssl
+@tests
+
+import sh.sysl.openssl.c
+import sysl.fs.{make_dir, remove_dir_all, set_permissions, symlink, temp_dir, write_text}
+import sysl.harness.*
+import sysl.text.{cstring, from_utf8_unchecked}
+
+private extern "X509_STORE_load_path" store_load_path(store: *c.X509Store, dir: *const u8) -> i32
+private extern "setenv" c_setenv(name: *const u8, value: *const u8, replace: i32) -> i32
+private extern "unsetenv" c_unsetenv(name: *const u8) -> i32
+
+private ca_a() -> string = from_utf8_unchecked(embed("testdata/store_ca_a.pem"))
+private ca_b() -> string = from_utf8_unchecked(embed("testdata/store_ca_b.pem"))
+private crl() -> string = from_utf8_unchecked(embed("testdata/store_crl.pem"))
+private leaf() -> string = from_utf8_unchecked(embed("testdata/store_leaf.pem"))
+private leaf_key() -> string = from_utf8_unchecked(embed("testdata/store_leaf_key.pem"))
+
+// The name OpenSSL looks `ca_a` up by in a directory (`openssl x509 -hash`).
+private const hashed_a: string = "b207fedf.0"
+
+private set(name: string, value: string)
+    val to = cstring(name)
+    val what = cstring(value)
+
+    assert_eq(c_setenv(to.ptr, what.ptr, 1), 0)
+end set
+
+// Neither variable set, whatever the suite was started with.
+private forget_the_environment()
+    val file = cstring("SSL_CERT_FILE")
+    val dir = cstring("SSL_CERT_DIR")
+
+    c_unsetenv(file.ptr)
+    c_unsetenv(dir.ptr)
+end forget_the_environment
+
+// A machine with nothing on it yet. Its own store is `own.pem` and `certs`, and its bundles are
+// `one.pem`, `two.pem` and `three.pem`.
+private machine() -> string
+    forget_the_environment()
+
+    temp_dir("openssl-store").unwrap()
+
+private put(root: string, name: string, text: string) = write_text(s"${root}/${name}", text).unwrap()
+
+private places(root: string) -> Places =
+    Places(s"${root}/own.pem", s"${root}/certs", [s"${root}/one.pem", s"${root}/two.pem", s"${root}/three.pem"])
+
+private own_store(root: string, ctx: *c.SslCtx) -> bool
+    val store = c.ctx_get_cert_store(ctx)
+    val file = cstring(s"${root}/own.pem")
+    val dir = cstring(s"${root}/certs")
+
+    c.store_load_file(store, file.ptr)
+    store_load_path(store, dir.ptr)
+    c.err_clear_error()
+
+    true
+end own_store
+
+private client_at(root: string) -> Result[&sync Client, Error] =
+    client_of(places(root), (ctx) -> own_store(root, ctx))
+
+private client_trusting_at(root: string, pem: string) -> Result[&sync Client, Error] =
+    client_trusting_of(places(root), (ctx) -> own_store(root, ctx), pem.bytes)
+
+private pump(from: &Stream, to: &Stream)
+    var out: [16384]u8
+
+    loop
+        val n = from.outgoing(out[0..<16384])
+
+        if n == 0 then break
+
+        to.incoming(out[0..<n]).unwrap()
+    end loop
+end pump
+
+private handshake_with(cl: &sync Client) -> Result[unit, Error]
+    val sv = server(leaf().bytes, leaf_key().bytes).unwrap()
+    val a = connect(cl, "localhost").unwrap()
+    val b = accept(sv).unwrap()
+
+    for round in 0..<16
+        val near = a.handshake()?
+
+        pump(a, b)
+
+        val far = b.handshake()?
+
+        pump(b, a)
+
+        if near == Step.Done && far == Step.Done then return Ok(())
+    end for
+
+    Err(fail(c.SSL_ERROR_SSL, "the handshake never settled"))
+end handshake_with
+
+private assert_accepts(cl: &sync Client) = handshake_with(cl).unwrap()
+
+// Refused because nobody trusted vouches for the certificate, and for no other reason.
+private assert_refuses(cl: &sync Client)
+    val r = handshake_with(cl)
+
+    assert(r.is_err(), "a certificate nobody trusted signed was accepted")
+
+    r.unwrap_err().refusal() match
+        Some(Untrusted) -> ()
+        _ -> assert(false, r.unwrap_err().message)
+end assert_refuses
+
+@test
+a_server_is_accepted_once_its_authority_is_in_the_systems_bundle()
+    val root = machine()
+
+    put(root, "one.pem", ca_b())
+    assert_refuses(client_at(root).unwrap())
+
+    put(root, "one.pem", ca_a())
+    assert_accepts(client_at(root).unwrap())
+    assert_eq(c.err_get_error(), 0)
+
+    remove_dir_all(root).unwrap()
+
+@test
+an_empty_certificate_directory_is_no_store()
+    val root = machine()
+
+    put(root, "one.pem", ca_a())
+    make_dir(s"${root}/certs").unwrap()
+
+    assert_accepts(client_at(root).unwrap())
+    remove_dir_all(root).unwrap()
+
+@test
+a_directory_of_files_openssl_never_opens_is_no_store()
+    val root = machine()
+
+    put(root, "one.pem", ca_a())
+    make_dir(s"${root}/certs").unwrap()
+
+    // The placeholder a package manager leaves, a certificate under a name that is no hash, and names
+    // that are nearly one.
+    for name in [".keepme", "ca_b.pem", "b207fedf", "b207fedf.", "b207fedg.0", "b207fedf.x", "b207fedf0.0"]
+        put(root, s"certs/${name}", ca_b())
+
+    assert_accepts(client_at(root).unwrap())
+    remove_dir_all(root).unwrap()
+
+@test
+a_hashed_name_that_leads_nowhere_is_no_store()
+    val root = machine()
+
+    put(root, "one.pem", ca_a())
+    make_dir(s"${root}/certs").unwrap()
+    symlink(s"${root}/gone.pem", s"${root}/certs/0123abcd.0").unwrap()
+
+    assert_accepts(client_at(root).unwrap())
+    remove_dir_all(root).unwrap()
+
+@test
+a_file_where_the_directory_should_be_is_no_store()
+    val root = machine()
+
+    put(root, "one.pem", ca_a())
+    put(root, "certs", "not a directory")
+
+    assert_accepts(client_at(root).unwrap())
+    remove_dir_all(root).unwrap()
+
+@test
+a_directory_that_holds_an_authority_is_used_and_not_added_to()
+    val root = machine()
+
+    // The one in the directory is for another subject, so a server is refused unless the bundle was read.
+    make_dir(s"${root}/certs").unwrap()
+    put(root, "certs/0123ABcd.12", ca_b())
+    put(root, "one.pem", ca_a())
+    assert_refuses(client_at(root).unwrap())
+
+    put(root, s"certs/${hashed_a}", ca_a())
+    put(root, "one.pem", ca_b())
+    assert_accepts(client_at(root).unwrap())
+
+    remove_dir_all(root).unwrap()
+
+@test
+a_directory_that_cannot_be_listed_is_not_taken_for_empty()
+    val root = machine()
+
+    make_dir(s"${root}/certs").unwrap()
+    put(root, "certs/0123abcd.0", ca_b())
+    put(root, "one.pem", ca_a())
+    set_permissions(s"${root}/certs", 0).unwrap()
+
+    val made = client_at(root)
+
+    set_permissions(s"${root}/certs", 0o700).unwrap()
+    assert_refuses(made.unwrap())
+    remove_dir_all(root).unwrap()
+
+@test
+a_file_that_holds_an_authority_is_used_and_not_added_to()
+    val root = machine()
+
+    put(root, "own.pem", ca_b())
+    put(root, "one.pem", ca_a())
+    assert_refuses(client_at(root).unwrap())
+
+    put(root, "own.pem", ca_a())
+    put(root, "one.pem", ca_b())
+    assert_accepts(client_at(root).unwrap())
+
+    remove_dir_all(root).unwrap()
+
+@test
+a_file_that_holds_no_authority_is_no_store()
+    val root = machine()
+
+    put(root, "one.pem", ca_a())
+
+    for text in ["", "this is not a certificate\n", crl()]
+        put(root, "own.pem", text)
+        assert_accepts(client_at(root).unwrap())
+    end for
+
+    remove_dir_all(root).unwrap()
+
+@test
+the_first_bundle_with_an_authority_is_the_only_one_read()
+    val root = machine()
+
+    put(root, "two.pem", ca_b())
+    put(root, "three.pem", ca_a())
+    assert_refuses(client_at(root).unwrap())
+
+    put(root, "one.pem", ca_a())
+    assert_accepts(client_at(root).unwrap())
+
+    remove_dir_all(root).unwrap()
+
+@test
+a_bundle_that_holds_no_authority_is_passed_over()
+    val root = machine()
+
+    put(root, "two.pem", ca_a())
+
+    val damaged = s"${ca_b()}-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"
+
+    for text in ["", "this is not a certificate\n", crl(), damaged]
+        put(root, "one.pem", text)
+        assert_accepts(client_at(root).unwrap())
+        assert_eq(c.err_get_error(), 0)
+    end for
+
+    remove_dir_all(root).unwrap()
+
+@test
+a_machine_with_no_authorities_is_an_error_naming_everywhere_looked()
+    val root = machine()
+
+    put(root, "two.pem", "this is not a certificate\n")
+
+    val e = client_at(root).unwrap_err()
+
+    assert(e.message.contains("no certificate authorities"), e.message)
+
+    for name in ["own.pem", "certs", "one.pem", "two.pem", "three.pem"]
+        assert(e.message.contains(s"${root}/${name}"), e.message)
+
+    for way in ["SSL_CERT_FILE", "SSL_CERT_DIR", "client_trusting"] do assert(e.message.contains(way), e.message)
+
+    assert_eq(e.verify, 0)
+    assert_eq(c.err_get_error(), 0)
+    remove_dir_all(root).unwrap()
+
+@test
+a_program_with_authorities_of_its_own_needs_no_store()
+    val root = machine()
+
+    assert_accepts(client_trusting_at(root, ca_a()).unwrap())
+    assert_refuses(client_trusting_at(root, ca_b()).unwrap())
+    remove_dir_all(root).unwrap()
+
+@test
+authorities_of_a_programs_own_are_added_to_the_machines()
+    val root = machine()
+
+    put(root, "one.pem", ca_a())
+    assert_accepts(client_trusting_at(root, ca_b()).unwrap())
+
+    put(root, "one.pem", ca_b())
+    assert_accepts(client_trusting_at(root, ca_a()).unwrap())
+
+    // The public one, on this machine.
+    assert_accepts(client_trusting(ca_a().bytes).unwrap())
+    assert_refuses(client_trusting(ca_b().bytes).unwrap())
+
+    remove_dir_all(root).unwrap()
+
+@test
+authorities_of_a_programs_own_that_cannot_be_read_are_an_error()
+    val root = machine()
+
+    put(root, "one.pem", ca_a())
+
+    for text in ["", "this is not a certificate\n", s"${ca_a()}-----BEGIN CERTIFICATE-----\n"]
+        assert(client_trusting_at(root, text).is_err(), text)
+        assert(client_trusting(text.bytes).is_err(), text)
+    end for
+
+    remove_dir_all(root).unwrap()
+
+@test
+the_store_the_environment_names_is_the_one_used()
+    val root = machine()
+
+    make_dir(s"${root}/hashed").unwrap()
+    put(root, s"hashed/${hashed_a}", ca_a())
+    put(root, "a.pem", ca_a())
+    assert_refuses(client().unwrap())
+
+    set("SSL_CERT_FILE", s"${root}/a.pem")
+    assert_accepts(client().unwrap())
+
+    forget_the_environment()
+    set("SSL_CERT_DIR", s"${root}/hashed")
+    assert_accepts(client().unwrap())
+
+    remove_dir_all(root).unwrap()
+
+// A bundle that would be read is there each time, and either variable on its own keeps it from being
+// read. **The client is made**, as it always was, and refuses everybody.
+@test
+what_the_environment_names_is_never_replaced()
+    val root = machine()
+
+    put(root, "one.pem", ca_a())
+    put(root, "garbage.pem", "this is not a certificate\n")
+    make_dir(s"${root}/bare").unwrap()
+
+    for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        for value in ["", s"${root}/gone", s"${root}/garbage.pem", s"${root}/bare"]
+            forget_the_environment()
+            set(name, value)
+            assert_refuses(client_at(root).unwrap())
+            assert_refuses(client().unwrap())
+        end for
+    end for
+
+    forget_the_environment()
+    assert_accepts(client_at(root).unwrap())
+    remove_dir_all(root).unwrap()
+
+@test
+a_client_whose_chosen_store_is_empty_can_still_be_told_whom_to_trust()
+    forget_the_environment()
+    set("SSL_CERT_FILE", "")
+    set("SSL_CERT_DIR", "")
+
+    val cl = client().unwrap()
+
+    cl.trust(ca_a().bytes).unwrap()
+    assert_accepts(cl)
+
+@test
+the_environment_is_no_choice_where_the_rights_are_borrowed()
+    forget_the_environment()
+    assert(!somebody_chose(false))
+    assert(!somebody_chose(true))
+
+    set("SSL_CERT_FILE", "/anywhere")
+    assert(somebody_chose(false))
+    assert(!somebody_chose(true))
+
+@test
+this_machines_places_are_openssls_own_and_then_the_systems()
+    val here = this_machine()
+
+    assert(here.file.ends_with("/cert.pem"), here.file)
+    assert(here.dir.ends_with("/certs"), here.dir)
+    assert_eq(here.bundles.len, 4)
+    assert_eq(here.bundles[0], "/etc/ssl/cert.pem")
+    assert_eq(here.bundles[1], "/etc/ssl/certs/ca-certificates.crt")
+    assert_eq(here.bundles[2], "/etc/pki/tls/certs/ca-bundle.crt")
+    assert_eq(here.bundles[3], "/etc/ssl/ca-bundle.pem")
+
+@test
+an_openssl_that_cannot_read_its_own_places_is_an_error()
+    val root = machine()
+
+    put(root, "one.pem", ca_a())
+    assert(client_of(places(root), (ctx) -> false).is_err())
+    remove_dir_all(root).unwrap()
