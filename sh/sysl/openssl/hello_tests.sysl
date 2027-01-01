@@ -981,6 +981,9 @@ the_chosen_server_says_whether_tickets_are_issued()
         assert(resumes(speaking(version), front_without, with, with), "the first server's setting outlived the choice")
         assert(!resumes(speaking(version), front, without, without), "a server that issues no tickets issued one")
 
+    // With neither, TLS 1.3 sends the client nothing to keep.
+    assert(visit(trusting(), front, without, "a.example", None).0.is_none(), "a session nothing keeps was offered for resuming")
+
 private same_byte(b: u8) -> Buf[u8] = filled(80, b)
 
 @test

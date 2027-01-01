@@ -270,6 +270,7 @@ extern "SSL_client_hello_get0_ext" client_hello_get0_ext(ssl: *Ssl, ty: u32, out
 // says**: the protocol versions and options a session copied when it was made stay as they were, and
 // its ticket keys and session cache are for ever those of the context it was made from.
 extern "SSL_set_SSL_CTX" ssl_set_ssl_ctx(ssl: *Ssl, ctx: *SslCtx) -> *SslCtx
+extern "SSL_set_num_tickets" ssl_set_num_tickets(ssl: *Ssl, count: usize) -> i32
 extern "SSL_set_options" ssl_set_options(ssl: *Ssl, op: u64) -> u64
 extern "SSL_clear_options" ssl_clear_options(ssl: *Ssl, op: u64) -> u64
 extern "SSL_get_options" ssl_get_options(ssl: *Ssl) -> u64
@@ -350,6 +351,9 @@ extern "SSL_CTX_set_session_id_context" ctx_set_session_id_context(ctx: *SslCtx,
 extern "SSL_CTX_set_options" ctx_set_options(ctx: *SslCtx, op: u64) -> u64
 extern "SSL_CTX_clear_options" ctx_clear_options(ctx: *SslCtx, op: u64) -> u64
 extern "SSL_CTX_get_options" ctx_get_options(ctx: *SslCtx) -> u64
+
+// How many TLS 1.3 tickets a server sends after a full handshake; two by default.
+extern "SSL_CTX_set_num_tickets" ctx_set_num_tickets(ctx: *SslCtx, count: usize) -> i32
 
 // ## Signing and verifying a digest
 //
@@ -606,6 +610,7 @@ c const
     // What the session `ctrl` commands expand to, so resumption needs no macro either.
     SSL_CTRL_SET_SESS_CACHE_SIZE: i32 = "SSL_CTRL_SET_SESS_CACHE_SIZE"
     SSL_CTRL_SET_SESS_CACHE_MODE: i32 = "SSL_CTRL_SET_SESS_CACHE_MODE"
+    SSL_CTRL_GET_SESS_CACHE_MODE: i32 = "SSL_CTRL_GET_SESS_CACHE_MODE"
     SSL_CTRL_SET_TLSEXT_TICKET_KEYS: i32 = "SSL_CTRL_SET_TLSEXT_TICKET_KEYS"
     SSL_SESS_CACHE_OFF: i64 = "SSL_SESS_CACHE_OFF"
     SSL_SESS_CACHE_SERVER: i64 = "SSL_SESS_CACHE_SERVER"

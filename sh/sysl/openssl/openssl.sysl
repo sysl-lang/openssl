@@ -610,12 +610,18 @@ struct Stream
 
         with.gate.seal()
 
+        // The cache stays the first server's, and whether tickets are issued is the chosen one's.
+        val tickets = ticket_count(remembers_sessions(c.ssl_get_ssl_ctx(self.ssl)), with.ctx)
+
         if c.ssl_set_ssl_ctx(self.ssl, with.ctx) == null
             return Err(fail(c.SSL_ERROR_SSL, "could not change the server of a TLS session"))
 
         self.under = Under.AsServer(with)
 
         carry(with.ctx, self.ssl)?
+
+        if c.ssl_set_num_tickets(self.ssl, tickets) != 1
+            return Err(fail(c.SSL_ERROR_SSL, "the number of session tickets was refused"))
 
         if !with.named && c.ssl_set_session_id_context(self.ssl, &with.identity[0], 32) != 1
             return Err(fail(c.SSL_ERROR_SSL, "the session id context was refused"))
@@ -1135,7 +1141,7 @@ struct Server
             c.ctx_ctrl(ctx, c.SSL_CTRL_SET_SESS_CACHE_MODE, c.SSL_SESS_CACHE_SERVER, null)
             c.ctx_ctrl(ctx, c.SSL_CTRL_SET_SESS_CACHE_SIZE, i64(size), null)
 
-            Ok(()))
+            count_tickets(ctx))
     end session_cache
 
     // Remember no sessions. **Tickets are not affected**: a client holding a ticket carries its own
@@ -1146,7 +1152,7 @@ struct Server
         self.gate.configure(() ->
             c.ctx_ctrl(ctx, c.SSL_CTRL_SET_SESS_CACHE_MODE, c.SSL_SESS_CACHE_OFF, null)
 
-            Ok(()))
+            count_tickets(ctx))
     end no_session_cache
 
     // What this server calls itself when it issues a session: **a session is resumed only by a server
@@ -1215,7 +1221,7 @@ struct Server
         self.gate.configure(() ->
             if on then c.ctx_clear_options(ctx, c.SSL_OP_NO_TICKET) else c.ctx_set_options(ctx, c.SSL_OP_NO_TICKET)
 
-            Ok(()))
+            count_tickets(ctx))
     end tickets
 
     // The keys tickets are encrypted under: **exactly 80 bytes** -- a 16-byte key name, a 32-byte
@@ -1489,3 +1495,19 @@ private begin(of: &sync Server, choice: Option[&Choice]) -> Result[&Stream, Erro
 
     Ok(made)
 end begin
+
+// How many tickets a TLS 1.3 server sends: OpenSSL's own two, or none where it issues no stateless ones
+// and no session is remembered. **OpenSSL 3 sends them even then**, each naming a session nothing keeps.
+private ticket_count(remembers: bool, issuer: *c.SslCtx) -> usize =
+    if remembers || c.ctx_get_options(issuer) & c.SSL_OP_NO_TICKET == 0 then 2 else 0
+
+// Whether a server with this context remembers its sessions.
+private remembers_sessions(ctx: *c.SslCtx) -> bool =
+    c.ctx_ctrl(ctx, c.SSL_CTRL_GET_SESS_CACHE_MODE, 0, null) & c.SSL_SESS_CACHE_SERVER != 0
+
+private count_tickets(ctx: *c.SslCtx) -> Result[unit, Error]
+    if c.ctx_set_num_tickets(ctx, ticket_count(remembers_sessions(ctx), ctx)) != 1
+        return Err(fail(c.SSL_ERROR_SSL, "the number of session tickets was refused"))
+
+    Ok(())
+end count_tickets

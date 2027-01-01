@@ -298,6 +298,23 @@ with_tickets_and_the_cache_both_off_nothing_resumes()
     assert(nothing, "a TLS 1.2 server with no cache and no tickets resumed a session")
 
 @test
+either_one_turned_back_on_sends_tickets_again()
+    // Whichever was turned off last, and whichever comes back.
+    val cached = tls_server()
+
+    cached.no_session_cache().unwrap()
+    cached.tickets(false).unwrap()
+    cached.session_cache(16).unwrap()
+    assert(resumes(trusting(), cached, cached), "the cache came back and no ticket named a session in it")
+
+    val ticketed = tls_server()
+
+    ticketed.tickets(false).unwrap()
+    ticketed.no_session_cache().unwrap()
+    ticketed.tickets(true).unwrap()
+    assert(resumes(trusting(), ticketed, ticketed), "tickets came back and none was sent")
+
+@test
 with_tickets_off_the_cache_resumes()
     val sv = tls_server()
 
