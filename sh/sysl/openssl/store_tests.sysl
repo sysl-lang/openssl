@@ -16,6 +16,7 @@ module sh.sysl.openssl
 import sh.sysl.openssl.c
 import sysl.fs.{make_dir, remove_dir_all, set_permissions, symlink, temp_dir, write_text}
 import sysl.harness.*
+import sysl.testing.skip
 import sysl.text.{cstring, from_utf8_unchecked}
 import sysl.threads.scope
 
@@ -295,7 +296,9 @@ a_connection_with_nobody_to_trust_is_refused_naming_everywhere_looked()
     // Twice, since a refusal must not let the next one through.
     for again in 0..<2
         assert_says_nobody(root, connect(cl, "localhost").unwrap_err())
-        assert_says_nobody(root, quic_client(cl, "localhost", [4, 2, 68, 0]).unwrap_err())
+
+        // An OpenSSL with no QUIC refuses that first, whoever is trusted.
+        if c.QUIC_TLS then assert_says_nobody(root, quic_client(cl, "localhost", [4, 2, 68, 0]).unwrap_err())
     end for
 
     assert_eq(c.err_get_error(), 0)
@@ -306,13 +309,21 @@ a_client_with_no_store_connects_once_it_is_told_whom_to_trust()
     val root = machine()
     val right = client_at(root).unwrap()
     val wrong = client_at(root).unwrap()
-    val over_quic = client_at(root).unwrap()
 
     right.trust(ca_a().bytes).unwrap()
     assert_accepts(right)
 
     wrong.trust(ca_b().bytes).unwrap()
     assert_refuses(wrong)
+
+    remove_dir_all(root).unwrap()
+
+@test
+a_client_with_no_store_speaks_quic_once_it_is_told_whom_to_trust()
+    if !c.QUIC_TLS then skip(s"QUIC needs OpenSSL 3.5, and this is ${c.OPENSSL_VERSION_STR}")
+
+    val root = machine()
+    val over_quic = client_at(root).unwrap()
 
     over_quic.trust(ca_a().bytes).unwrap()
     assert(quic_client(over_quic, "localhost", [4, 2, 68, 0]).is_ok())

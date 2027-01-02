@@ -7,7 +7,7 @@ signatures, digests, HMAC, HKDF and authenticated encryption.
 
 ```
 dependencies {
-  openssl { git = "github.com/sysl-lang/openssl", version = "0.7.4" }
+  openssl { git = "github.com/sysl-lang/openssl", version = "0.7.5" }
 }
 ```
 
@@ -42,7 +42,7 @@ it is complete.
 | `aead.sysl` | AES-GCM and ChaCha20-Poly1305 |
 
 Only the EVP tier of OpenSSL 3 is bound — nothing deprecated — and it builds unchanged against
-OpenSSL 3 and OpenSSL 4.
+OpenSSL 3, from 3.0 on, and OpenSSL 4. Only QUIC needs a newer one, 3.5: see [Requirements](#requirements).
 
 ## A client
 
@@ -322,6 +322,10 @@ to run the handshake, and `poll()` for what came out, in order: `Secret(level, w
 `Server.keylog` (an NSS key log file, for Wireshark); `Server.max_early_data` and
 `Session.max_early_data`. Resumption and 0-RTT work end to end, including a server rejecting 0-RTT.
 
+- **It needs OpenSSL 3.5 or newer.** Built with an older one, everything here still compiles and links,
+  and `quic_client` and `quic_server` answer an `Error` saying so: `QUIC needs OpenSSL 3.5 or newer,
+  and this program was built with OpenSSL 3.0.13`. `suites`, `keylog` and the early-data limits
+  serve TLS as well and work on any OpenSSL 3.
 - **The suite is known at the first secret**, since QUIC derives packet keys the moment it has one.
 - **A `QuicTls` dropped mid-connection still leaves its session resumable**: QUIC sends no TLS
   close, which OpenSSL would otherwise read as truncation and forget the session.
@@ -542,9 +546,18 @@ sudo apt install libssl-dev     # Debian / Ubuntu
 sudo pacman -S openssl          # Arch
 ```
 
+| what | OpenSSL |
+|---|---|
+| TLS at both ends, keys, signatures, digests, HMAC, HKDF, authenticated encryption, header protection | 3.0 or newer, which includes Ubuntu 24.04's 3.0.13 |
+| TLS for QUIC (`quic_client`, `quic_server`) | 3.5 or newer; an ordinary `Error` on an older one |
+
+**Which one is decided by the headers the program is built against.** A program that makes QUIC
+connections, built with 3.5, does not start on an older library.
+
 ## Testing
 
-`sysl test .` — 360 tests, **none of which needs a network.**
+`sysl test .` — 364 tests, **none of which needs a network.** The 21 that make a QUIC connection are
+skipped on an OpenSSL older than 3.5, and the run says so for each.
 
 **The primitives are checked against the documents that define them, not against the `openssl`
 command** — two views of one library agree with each other's mistakes.

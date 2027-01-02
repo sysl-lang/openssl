@@ -4,11 +4,18 @@
 // **The oracles are the other end and OpenSSL's own key log.** A secret one end writes under is the
 // one the other end reads under, and both are the line `SSLKEYLOGFILE` records for that level, so a
 // secret yielded at the wrong level, cut short or from the wrong end fails three ways.
+//
+// **A QUIC connection needs OpenSSL 3.5**, so each test that makes one skips itself on an older library
+// by `needs_quic`, and the run counts it as ignored. **That is its first line**: `skip` ends the process
+// where it stands, and LeakSanitizer calls whatever the test had already made a leak. What an older
+// library answers instead has its own test.
 
 module sh.sysl.openssl
 @tests
 
+import sh.sysl.openssl.c
 import sysl.harness.*
+import sysl.testing.skip
 import sysl.buf.{Buf, buf}
 import sysl.fs.{temp_dir, read_text, remove_dir_all}
 import sysl.text.from_utf8_unchecked
@@ -38,6 +45,9 @@ private key() -> string = raw"""
 // Each end's transport parameters: different lengths, so one delivered to the wrong end shows.
 private client_params() -> [4]u8 = [0x04, 0x02, 0x44, 0x00]
 private server_params() -> [6]u8 = [0x04, 0x02, 0x44, 0x00, 0x08, 0x01]
+
+private needs_quic()
+    if !c.QUIC_TLS then skip(s"QUIC needs OpenSSL 3.5, and this is ${c.OPENSSL_VERSION_STR}")
 
 private quic_trusting() -> &sync Client
     val cl = client().unwrap()
@@ -150,8 +160,59 @@ private secret_len(suite: Suite) -> usize
         Aes256GcmSha384 -> 48
         _ -> 32
 
+@test
+quic_is_refused_by_name_on_an_openssl_without_it()
+    val cl = quic_trusting()
+    val sv = quic_tls_server()
+    val at_client = quic_client(cl, "localhost", client_params()[0..<4])
+    val at_server = quic_server(sv, server_params()[0..<6])
+
+    if c.OPENSSL_VERSION_NUMBER >= 0x30500000
+        assert(at_client.is_ok() && at_server.is_ok(), "QUIC refused on an OpenSSL that has it")
+        return
+    end if
+
+    for e in [at_client.unwrap_err(), at_server.unwrap_err()]
+        assert(e.message.contains("needs OpenSSL 3.5 or newer"), s"refused as ${e.message}")
+        assert(e.message.contains(c.OPENSSL_VERSION_STR), s"refused as ${e.message}")
+        assert(e.refusal().is_none(), "a missing interface taken for a refused certificate")
+
+    // Nothing was begun, so neither context is sealed and both still do TLS.
+    cl.suites([Suite.Aes128GcmSha256]).unwrap()
+    sv.suites([Suite.Aes128GcmSha256]).unwrap()
+    tls_ticket(cl, sv)
+end quic_is_refused_by_name_on_an_openssl_without_it
+
+@test
+the_suites_and_the_key_log_serve_tls_too()
+    // No QUIC in it, so it runs on every OpenSSL 3.
+    val dir = temp_dir("openssl-tls-keylog").unwrap()
+    val file = s"${dir}/keys.log"
+    val cl = quic_trusting()
+    val sv = quic_tls_server()
+
+    cl.keylog(file).unwrap()
+    sv.suites([Suite.ChaCha20Poly1305Sha256]).unwrap()
+
+    val a = connect(cl, "localhost").unwrap()
+    val b = accept(sv).unwrap()
+
+    shake(a, b)
+
+    assert_eq(c.cipher_get_protocol_id(c.ssl_get_current_cipher(a.ssl)), 0x1303)
+
+    val log = read_text(file).unwrap()
+
+    remove_dir_all(dir).unwrap()
+
+    for label in ["CLIENT_HANDSHAKE_TRAFFIC_SECRET", "SERVER_HANDSHAKE_TRAFFIC_SECRET", "CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0"]
+        assert(log.contains(s"${label} "), s"no ${label} line")
+end the_suites_and_the_key_log_serve_tls_too
+
 // The handshake with one suite pinned at the server, checked end to end.
 private handshake_with(suite: Suite)
+    needs_quic()
+
     val sv = quic_tls_server()
 
     sv.suites([suite]).unwrap()
@@ -219,6 +280,8 @@ a_quic_handshake_completes_with_chacha20_poly1305() = handshake_with(Suite.ChaCh
 
 @test
 the_suite_is_known_when_the_first_secret_is_handed_out()
+    needs_quic()
+
     // QUIC derives packet keys from a secret the moment it has it, with the suite's hash and AEAD,
     // so the suite has to be right at the first `Secret` rather than only at the end.
     val sv = quic_tls_server()
@@ -260,6 +323,8 @@ the_suite_is_known_when_the_first_secret_is_handed_out()
 
 @test
 crypto_bytes_handed_over_one_at_a_time_still_complete_the_handshake()
+    needs_quic()
+
     // Every record OpenSSL is lent is then a fragment, and every `provide` lands between a lend and
     // the next -- the case the two queues per level are for.
     val (c, s) = pair(quic_trusting(), quic_tls_server())
@@ -272,6 +337,8 @@ crypto_bytes_handed_over_one_at_a_time_still_complete_the_handshake()
 
 @test
 the_secrets_are_the_ones_the_key_log_records()
+    needs_quic()
+
     val dir = temp_dir("openssl-keylog").unwrap()
     val file = s"${dir}/keys.log"
     val cl = quic_trusting()
@@ -331,6 +398,8 @@ a_key_log_with_no_file_and_suites_with_no_suite_are_refused()
 
 @test
 suites_and_the_key_log_are_settings_sealed_by_the_first_connection()
+    needs_quic()
+
     val cl = quic_trusting()
     val sv = quic_tls_server()
     val (c, s) = pair(cl, sv)
@@ -356,6 +425,8 @@ end first_session
 
 @test
 a_quic_session_is_resumed()
+    needs_quic()
+
     val cl = quic_trusting()
     val sv = quic_tls_server()
     val kept = first_session(cl, sv, false)
@@ -374,6 +445,8 @@ a_quic_session_is_resumed()
 
 @test
 a_session_issued_without_early_data_cannot_carry_it()
+    needs_quic()
+
     val cl = quic_trusting()
     val sv = quic_tls_server()
     val kept = first_session(cl, sv, false)
@@ -388,6 +461,8 @@ a_session_issued_without_early_data_cannot_carry_it()
 
 @test
 a_client_offers_early_data_only_with_a_session()
+    needs_quic()
+
     val c = quic_client(quic_trusting(), "localhost", client_params()[0..<4]).unwrap()
 
     assert(c.early_data(true).is_err(), "early data with no session")
@@ -395,6 +470,8 @@ a_client_offers_early_data_only_with_a_session()
 
 @test
 early_data_is_refused_once_the_handshake_has_begun()
+    needs_quic()
+
     val (c, s) = pair(quic_trusting(), quic_tls_server())
 
     s.advance().unwrap()
@@ -407,6 +484,8 @@ early_data_is_refused_once_the_handshake_has_begun()
 
 @test
 zero_rtt_is_accepted()
+    needs_quic()
+
     val cl = quic_trusting()
     val sv = quic_tls_server()
     val kept = first_session(cl, sv, true)
@@ -443,6 +522,8 @@ end zero_rtt_is_accepted
 
 @test
 the_context_early_data_limit_does_not_change_what_a_quic_ticket_says()
+    needs_quic()
+
     val cl = quic_trusting()
     val sv = quic_tls_server()
 
@@ -454,6 +535,8 @@ the_context_early_data_limit_does_not_change_what_a_quic_ticket_says()
 
 @test
 a_quic_server_without_early_data_issues_tickets_that_allow_none_whatever_the_limit()
+    needs_quic()
+
     val cl = quic_trusting()
     val sv = quic_tls_server()
 
@@ -463,6 +546,8 @@ a_quic_server_without_early_data_issues_tickets_that_allow_none_whatever_the_lim
 
 @test
 zero_rtt_is_rejected_by_a_server_that_does_not_allow_it()
+    needs_quic()
+
     val cl = quic_trusting()
     val sv = quic_tls_server()
     val kept = first_session(cl, sv, true)
@@ -497,6 +582,8 @@ end refused_by_client
 
 @test
 a_certificate_nobody_trusts_fails_with_an_unknown_ca_alert()
+    needs_quic()
+
     val cl = client().unwrap()
 
     cl.offer(["hq-interop"]).unwrap()
@@ -513,6 +600,8 @@ a_certificate_nobody_trusts_fails_with_an_unknown_ca_alert()
 
 @test
 a_certificate_for_another_host_fails_with_a_bad_certificate_alert()
+    needs_quic()
+
     val (e, cs) = refused_by_client(quic_trusting(), "elsewhere.example")
 
     val mismatch = e.refusal() match
@@ -525,6 +614,8 @@ a_certificate_for_another_host_fails_with_a_bad_certificate_alert()
 
 @test
 no_common_application_protocol_fails_with_its_alert()
+    needs_quic()
+
     val cl = client().unwrap()
 
     cl.trust(certificate().bytes).unwrap()
@@ -543,6 +634,8 @@ no_common_application_protocol_fails_with_its_alert()
 
 @test
 a_quic_connection_keeps_its_contexts_alive()
+    needs_quic()
+
     // Both contexts are reachable only through the connections; ASan sees a freed one read.
     val (c, s) = pair(quic_trusting(), quic_tls_server())
     var cs = heard()
@@ -554,6 +647,8 @@ a_quic_connection_keeps_its_contexts_alive()
 
 @test
 a_connection_dropped_with_secrets_unread_is_freed()
+    needs_quic()
+
     // Its unpolled secrets are wiped and freed in `drop`; ASan and the counted heap see a mistake.
     val (c, s) = pair(quic_trusting(), quic_tls_server())
 
@@ -588,6 +683,14 @@ a_tls_ticket_carries_no_early_data_by_default()
 private tls_ticket(cl: &sync Client, sv: &sync Server) -> &sync Session
     val a = connect(cl, "localhost").unwrap()
     val b = accept(sv).unwrap()
+
+    shake(a, b)
+
+    a.session().unwrap()
+end tls_ticket
+
+// A whole TLS handshake, and the server's tickets taken in at the client.
+private shake(a: &Stream, b: &Stream)
     var out: [16384]u8
 
     for round in 0..<8
@@ -597,9 +700,7 @@ private tls_ticket(cl: &sync Client, sv: &sync Server) -> &sync Session
         move_bytes(b, a, out[0..<16384])
 
     a.receive(out[0..<16384]).unwrap()
-
-    a.session().unwrap()
-end tls_ticket
+end shake
 
 private move_bytes(from: &Stream, to: &Stream, out: []u8)
     loop

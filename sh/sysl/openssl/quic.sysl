@@ -17,6 +17,11 @@
 // The callbacks only append to queues on the `QuicTls`; nothing is done from inside OpenSSL that a
 // caller could see half of. They find the object through the address OpenSSL hands back to them,
 // which is the object's own.
+//
+// **On an OpenSSL older than 3.5 this all compiles and links, and no connection is made**: `quic_client`
+// and `quic_server` refuse, naming the version needed. What calls into the interface is under
+// `if const c.QUIC_TLS`, so a program built there asks the linker for none of its functions. `Suite`
+// and the key log above it are TLS 1.3's rather than QUIC's, and work on every OpenSSL 3.
 
 module sh.sysl.openssl
 
@@ -250,7 +255,7 @@ struct QuicTls
     early_data(*self, on: bool) -> Result[unit, Error]
         c.err_clear_error()
 
-        if c.ssl_set_quic_tls_early_data_enabled(self.ssl, if on then 1 else 0) != 1
+        if !allow_early_data(self.ssl, on)
             return Err(fail(c.SSL_ERROR_SSL, "early data is set before the handshake begins, and a client needs a session issued for QUIC early data offered first"))
 
         Ok(())
@@ -289,15 +294,18 @@ struct QuicTls
 
     // Install the callbacks, this end's transport parameters, and the address they are found by.
     private wire(*self) -> Result[unit, Error]
-        if c.ssl_set_quic_tls_cbs(self.ssl, &self.table[0], ptr_cast(self)) != 1
-            return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take the QUIC TLS callbacks"))
+        if const c.QUIC_TLS
+            if c.ssl_set_quic_tls_cbs(self.ssl, &self.table[0], ptr_cast(self)) != 1
+                return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take the QUIC TLS callbacks"))
 
-        val at: *const u8 = if self.params.len() == 0 then null else as_ptr(self.params.view())
+            val at: *const u8 = if self.params.len() == 0 then null else as_ptr(self.params.view())
 
-        if c.ssl_set_quic_tls_transport_params(self.ssl, at, self.params.len()) != 1
-            return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take the transport parameters"))
+            if c.ssl_set_quic_tls_transport_params(self.ssl, at, self.params.len()) != 1
+                return Err(fail(c.SSL_ERROR_SSL, "OpenSSL would not take the transport parameters"))
 
-        Ok(())
+            Ok(())
+        else
+            supported()
     end wire
 
     // What a non-positive answer meant: a wait, or the failure, with the certificate verdict.
@@ -332,6 +340,22 @@ impl Drop for QuicTls
         c.ssl_free(self.ssl)
     end drop
 
+// Whether this OpenSSL has the QUIC TLS interface; the refusal names the version that does.
+private supported() -> Result[unit, Error]
+    if const c.QUIC_TLS
+        Ok(())
+    else
+        Err(Error(c.SSL_ERROR_SSL, 0, s"QUIC needs OpenSSL 3.5 or newer, and this program was built with OpenSSL ${c.OPENSSL_VERSION_STR}", 0))
+end supported
+
+// Turn a connection's early data on or off; `false` where OpenSSL refuses.
+private allow_early_data(ssl: *c.Ssl, on: bool) -> bool
+    if const c.QUIC_TLS
+        c.ssl_set_quic_tls_early_data_enabled(ssl, if on then 1 else 0) == 1
+    else
+        false
+end allow_early_data
+
 // The dispatch table: OpenSSL's six callback numbers, each with its function, and the terminator.
 private dispatch() -> [7]c.OsslDispatch =
     [
@@ -357,8 +381,11 @@ end quic
 //
 // **The host is the SNI and what the certificate is checked against**, as for `connect`. The
 // client's `offer` list is the ALPN it sends, and QUIC requires one. **The first connection seals
-// the context.** A client with nobody to trust is refused here, as by `connect`.
+// the context.** A client with nobody to trust is refused here, as by `connect`. **Refused outright
+// on an OpenSSL older than 3.5**, which leaves the context unsealed.
 quic_client(of: &sync Client, host: string, params: []const u8) -> Result[&QuicTls, Error]
+    supported()?
+
     c.err_clear_error()
 
     of.begin()?
@@ -382,8 +409,10 @@ quic_client(of: &sync Client, host: string, params: []const u8) -> Result[&QuicT
 end quic_client
 
 // The TLS of a QUIC server, sending `params` as its transport parameters. **The first connection
-// seals the context.**
+// seals the context.** Refused on an OpenSSL older than 3.5, as by `quic_client`.
 quic_server(of: &sync Server, params: []const u8) -> Result[&QuicTls, Error]
+    supported()?
+
     c.err_clear_error()
 
     of.gate.seal()
@@ -400,7 +429,7 @@ quic_server(of: &sync Server, params: []const u8) -> Result[&QuicTls, Error]
 
     // The context's `max_early_data` is a TLS-over-TCP setting; a QUIC connection takes only 0 or
     // 0xffffffff, and OpenSSL fails the handshake on any other, so the connection's own is fixed.
-    if c.ssl_set_quic_tls_early_data_enabled(ssl, 0) != 1
+    if !allow_early_data(ssl, false)
         return Err(fail(c.SSL_ERROR_SSL, "could not turn early data off"))
 
     Ok(made)

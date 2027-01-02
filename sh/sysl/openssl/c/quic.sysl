@@ -11,6 +11,7 @@ module sh.sysl.openssl.c
 
 @include("openssl/ssl.h")
 @include("openssl/core_dispatch.h")
+@include("quic_numbers.h")
 
 opaque struct SslCipher
 
@@ -20,6 +21,9 @@ struct OsslDispatch
     function_id: i32
     function: *u8
 
+// **The next three functions are in OpenSSL 3.5 and newer only.** An older library has no such symbols,
+// so a call to one is written in an `if const QUIC_TLS` arm: elsewhere the arm is not compiled and
+// nothing asks the linker for them.
 extern "SSL_set_quic_tls_cbs" ssl_set_quic_tls_cbs(ssl: *Ssl, table: *OsslDispatch, arg: *u8) -> i32
 
 // **The buffer must outlive its sending**: OpenSSL keeps the pointer, not a copy.
@@ -56,7 +60,15 @@ extern "SSL_get_SSL_CTX" ssl_get_ssl_ctx(ssl: *Ssl) -> *SslCtx
 extern "SSL_CTX_set_ex_data" ctx_set_ex_data(ctx: *SslCtx, idx: i32, data: *u8) -> i32
 extern "SSL_CTX_get_ex_data" ctx_get_ex_data(ctx: *SslCtx, idx: i32) -> *u8
 
+// Whether the OpenSSL this is built against has the interface, from its headers.
+const QUIC_TLS: bool = OPENSSL_VERSION_NUMBER >= 0x30500000
+
+// **The `OSSL_` numbers come from `quic_numbers.h` where OpenSSL's headers predate them**, so this
+// block reads on every OpenSSL 3 and the real header's value wins wherever it has one.
 c const
+    OPENSSL_VERSION_NUMBER: u64 = "OPENSSL_VERSION_NUMBER"
+    OPENSSL_VERSION_STR: string = "OPENSSL_VERSION_STR"
+
     OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND: i32 = "OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND"
     OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD: i32 = "OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD"
     OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RELEASE_RCD: i32 = "OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RELEASE_RCD"
